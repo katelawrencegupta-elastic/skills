@@ -47,8 +47,9 @@ class DeploymentCountTests(unittest.TestCase):
             rows.append({"name": f"s{i}", "solution": "search", "region": "east", "bulk_gb_day": 1, "store_gb": 5})
         rows.append({"name": "west", "solution": "search", "region": "west", "bulk_gb_day": 1, "store_gb": 1})
         plans = region_feature_plans(rows)
-        self.assertEqual([plan["projects"] for plan in plans], [6, 4, 3])
-        self.assertEqual([plan["label"] for plan in plans], ["Ceiling", "−25%", "Floor"])
+        self.assertEqual([plan["projects"] for plan in plans], [6, 3])
+        self.assertEqual([plan["label"] for plan in plans], ["Ceiling", "Floor"])
+        self.assertEqual(plans[1]["from_projects"], 6)
         mixed = [set(row.get("solution") for row in group) for group in plans[-1]["groups"]]
         self.assertTrue(all(len(sols) == 1 for sols in mixed))
         one = [
@@ -57,7 +58,7 @@ class DeploymentCountTests(unittest.TestCase):
         ]
         self.assertEqual(
             [plan["projects"] for plan in region_feature_plans(one)],
-            [43, 32, 24, 18, 14, 10, 8, 6, 4, 3, 2, 1],
+            [43, 1],
         )
         from diag_inputs import reduction_counts
         self.assertEqual(reduction_counts(35, 14), [35, 26, 20, 15, 14])

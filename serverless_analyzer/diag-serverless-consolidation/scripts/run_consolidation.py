@@ -930,6 +930,15 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         (diag.get("sizing") or {}).get("consolidated", {}).setdefault("search", {})["workload"] = diag["workload"]
         for region, why in (fetched.get("errors") or {}).items():
             note_limit(diag, "search_proxy_workload_missing", f"Search in {region} was left unquoted: {why}")
+        for region, block in (fetched.get("regions") or {}).items():
+            if (block.get("ingest") or {}).get("ingest_unmeasured"):
+                note_limit(
+                    diag, "search_ingest_unmeasured",
+                    f"Search in {region} is quoted with ingest at the floor: its bundles measured no bulk rate "
+                    "(plain indices, no data stream or rollover). Traffic is measured from the proxy logs, "
+                    "so the price understates any real ingest.",
+                    severity="medium",
+                )
     except (Exception, SystemExit) as ex:
         failed_workload = diag.setdefault("workload", {})
         failed_workload["quote_window_fetch_error"] = str(ex)

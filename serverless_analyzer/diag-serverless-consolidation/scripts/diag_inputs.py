@@ -328,7 +328,11 @@ def _split_within_pairs(pairs: list[list[dict]], count: int) -> list[list[dict]]
 
 
 def region_feature_plans(rows: list[dict]) -> list[dict]:
-    """Ceiling is one project per ECH deployment. Each later bar is 25% fewer, until one per region and feature."""
+    """Two bars: the ceiling (one project per ECH deployment) and the floor (one per region and feature).
+
+    The 25%-fewer steps between them are not priced or drawn: the report shows the gap between 1:1 and the
+    floor, and each extra priced step was one more estimator total that could rise against the one before.
+    """
     n = len(rows)
     buckets: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
@@ -360,7 +364,10 @@ def region_feature_plans(rows: list[dict]) -> list[dict]:
             "floor": floor,
         })
         previous = len(groups) if groups else count
-    return plans
+    ends = [p for p in plans if p["label"] in ("Ceiling", "Floor")]
+    if len(ends) == 2 and ends[1]["label"] == "Floor":
+        ends[1]["from_projects"] = ends[0]["projects"]
+    return ends
 
 
 def pack(rows: list[dict], n: int) -> list[list[dict]]:
