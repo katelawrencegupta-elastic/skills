@@ -310,6 +310,18 @@ class DegradationDisclosureTests(unittest.TestCase):
         self.assertIn("Quote priced", [r["check"] for r in empty["checks"] if r["passed"] is False])
         self.assertTrue(integrity_score({"solutions": [{"solution": "observability", "has_workload": True, "direct": True, "serverless_mo": 100.0}]})["passed"])
 
+    def test_seal_text_replaces_whole_and_is_private(self):
+        import os, stat, tempfile
+        from pathlib import Path
+        from privacy import seal_text
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "run" / "a.json"
+            seal_text(target, '{"v": 1}')
+            seal_text(target, '{"v": 2, "x": "é"}')
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 2, "x": "é"}')
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+            self.assertEqual([p.name for p in target.parent.iterdir()], ["a.json"])  # no temp file left behind
+
     def test_money_reads_us_formats_only(self):
         from quote_checks import money
         self.assertEqual(money("$1,234.50"), 1234.5)

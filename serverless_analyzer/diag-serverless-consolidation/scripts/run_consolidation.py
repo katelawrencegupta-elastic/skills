@@ -115,7 +115,11 @@ class telemetry_lock:
 
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.fh = open(self.path, "a+")
-            fcntl.flock(self.fh, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_EX)
+            except OSError:
+                self.fh.close()
+                self.fh = None
         except (ImportError, OSError):
             self.fh = None
         return self

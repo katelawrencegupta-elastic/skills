@@ -2,6 +2,7 @@
 """File modes and a gitignore warning for customer artifacts. Stdlib only."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,9 +22,22 @@ def seal_dir(path: Path) -> None:
 
 
 def seal_text(path: Path, text: str) -> None:
-    """Write a customer file and keep it private to this user."""
+    """Write a customer file, private to this user from its first byte, and replace the old file whole.
+
+    The text goes to a sibling file created 0600, then `os.replace` swaps it in. A crash mid-write leaves the
+    previous file intact instead of truncated JSON the next step would read, and the file is never readable by
+    others between its creation and a later chmod.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     _chmod(path, 0o600)
 
 
