@@ -7,7 +7,8 @@ description: >-
   through the matching estimator read-back, and Search from local store and the service proxy request logs on the Search estimator sheet (the es3 notebook library behind `--search-notebook`).
   Produces one consolidation PDF at that month, priced as one serverless project per ECH deployment (1:1) with
   the floor kept as a consolidation option: the estimated reduction, annual cost and confidence
-  on page 1, the quote warnings on page 2, the sizing inputs, the cost at one project per deployment
+  on page 1, a cost-per-deployment table (every ECH deployment, its bill in the peak month and its serverless
+  cost) on page 3, the quote warnings, the sizing inputs, the cost at one project per deployment
   and at the floor (each with a per-deployment or per-project table and a map), a raw bulk ingest page, and an appendix.
   Triggers: diag consolidation, diagnostic bundles, serverless consolidation report,
   price serverless from diags, per-cluster serverless, ingest gap.

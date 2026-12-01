@@ -3733,6 +3733,87 @@ def _month_label(ym: str) -> str:
         return str(ym)
 
 
+_COST_STATUS = {
+    "priced": "1:1 project",
+    "stays_on_ech": "Stays on ECH",
+    "decommissioned": "Decommissioned",
+    "no_bundle": "No bundle",
+    "unpriced": "Not priced",
+}
+
+
+def cost_table_section(acc: dict) -> str:
+    """Page 3: every ECH deployment with its bill and what replaces it, on the cover's basis."""
+    c = acc.get("consolidation") or {}
+    t = c.get("cost_by_deployment") or {}
+    rows_in = t.get("rows") or []
+    if not rows_in:
+        return ""
+    totals = t.get("totals") or {}
+    peak = t.get("peak_month")
+    peak_label = _month_label(peak) if peak else "window"
+
+    def money(v) -> str:
+        return "—" if v is None else usd(v)
+
+    headers = [
+        "Deployment", "Solution · region", "Status",
+        f"ECH $/mo, {peak_label}" if peak else "ECH $/mo",
+        "ECH $/mo, 90-day avg", "Serverless project $/mo", "ML carried $/mo", "Serverless 1:1 $/mo",
+        "Floor share $/mo", "Reduction $/mo",
+    ]
+    align = ["left", "left", "left"] + ["right"] * 7
+    rows, tones = [], []
+    for r in rows_in:
+        where = " · ".join(x for x in (str(r.get("solution") or "").title(), r.get("region")) if x)
+        status = _COST_STATUS.get(r.get("status"), str(r.get("status") or ""))
+        rows.append([
+            r.get("name"), where, status,
+            money(r.get("ech_peak_mo")), money(r.get("ech_avg_mo")), money(r.get("project_mo")),
+            money(r.get("ml_mo")) if r.get("project_mo") is not None else "—",
+            money(r.get("serverless_mo")), money(r.get("floor_mo")),
+            money(r.get("delta_mo")),
+        ])
+        tones.append(None if r.get("status") == "priced" else "muted")
+    d_total = (totals.get("priced_ech_peak_mo") or 0) - (totals.get("priced_serverless_mo") or 0)
+    rows.append([
+        "Compared (1:1 projects)", "", "", money(totals.get("priced_ech_peak_mo")), money(totals.get("priced_ech_avg_mo")),
+        money(totals.get("priced_project_mo")), money(totals.get("priced_ml_mo")), money(totals.get("priced_serverless_mo")),
+        money(totals.get("priced_floor_mo")), money(d_total),
+    ])
+    tones.append(None)
+    for label, peak_key, avg_key in (
+        ("Stays on ECH, region not offered", "stays_ech_peak_mo", None),
+        ("Not compared (decommissioned, no price)", "not_compared_ech_peak_mo", None),
+    ):
+        amount = totals.get(peak_key)
+        if amount:
+            rows.append([label, "", "", money(amount), "", "", "", "", "", ""])
+            tones.append("muted")
+    rows.append(["All ECH deployments", "", "", money(totals.get("all_ech_peak_mo")), money(totals.get("all_ech_avg_mo")), "", "", "", "", ""])
+    tones.append(None)
+    sv = c.get("savings") or {}
+    notes = [
+        f"ECH $/mo for {peak_label} is each deployment's own K360 billed cost in the month the cover compares, the highest of the last complete months. "
+        "The 90-day average is the same deployment over the quote window.",
+        "Serverless project $/mo is the estimator read-back for that deployment's own 1:1 project. ML carried is its ML-node ECU, an EIS estimate that is not an estimator read-back. "
+        "Floor share is its part of the floor project it would be packed into, split by stored GB (Search) or bulk GB/day (Observability and Security).",
+        "Reduction is the deployment's ECH bill in that month minus its serverless 1:1 total. A negative figure means its project costs more than it bills on ECH today. "
+        "A project's minimum capacity can make a small deployment cost more as its own project.",
+    ]
+    if t.get("reconciles"):
+        notes.append(
+            f"The compared rows add to the cover: ECH {usd(sv.get('ech_list_mo'))}/mo against serverless {usd(sv.get('serverless_mo'))}/mo with the ML capacity."
+        )
+    else:
+        notes.append(
+            f"These rows do not add to the cover (ECH {usd(sv.get('ech_list_mo'))}/mo, serverless {usd(sv.get('serverless_mo'))}/mo). "
+            "A deployment's bill or price is missing from the split, so read the cover figures, not this total."
+        )
+    body = f"<div class='pc'>{table(headers, rows, align, tones)}</div>" + bullets(notes)
+    return section("Cost per deployment", body, new_page=True)
+
+
 def sizing_inputs_section(acc: dict) -> str:
     """Page 3: every input the estimators were given, by project, with the fleet totals they come from."""
     sz = acc.get("sizing") or {}
@@ -3818,6 +3899,8 @@ def _ceiling_rows(c: dict) -> tuple[list[list], list, list[dict]]:
     plan = c.get("per_cluster_plan") or {}
     rows_in = plan.get("rows") or []
     ech_by = {r.get("name"): r for r in (c.get("by_deployment") or [])}
+    # The cover compares the peak month, so each row shows that month's bill. Without it the rows keep the window average.
+    peak_by = {r.get("name"): r.get("ech_peak_mo") for r in ((c.get("cost_by_deployment") or {}).get("rows") or []) if r.get("ech_peak_mo") is not None}
     rows, tones = [], []
     shown = rows_in
     folded: list[dict] = []
@@ -3840,11 +3923,11 @@ def _ceiling_rows(c: dict) -> tuple[list[list], list, list[dict]]:
             cost = "—"
         else:
             cost = usd(cell.get("monthly"))
-        rows.append([r.get("name"), str(r.get("solution") or "").title(), r.get("region") or "—", bulk_cell(r.get("bulk_gb_day")), _ech_row_cost(ech_by.get(r.get("name"))), cost])
+        rows.append([r.get("name"), str(r.get("solution") or "").title(), r.get("region") or "—", bulk_cell(r.get("bulk_gb_day")), usd(peak_by[r.get("name")]) if r.get("name") in peak_by else _ech_row_cost(ech_by.get(r.get("name"))), cost])
         tones.append("warning" if status == "missing_diag" else ("muted" if status in ("no_bulk", "decommissioned") else None))
     if folded:
         rows.append([f"{len(folded)} smaller clusters", "", "", bulk_cell(sum(float(r.get("bulk_gb_day") or 0) for r in folded)),
-                     usd(sum(float((ech_by.get(r.get("name")) or {}).get("ech_cost_mo") if (ech_by.get(r.get("name")) or {}).get("ech_cost_mo") is not None else (ech_by.get(r.get("name")) or {}).get("ech_ecu_mo") or 0) for r in folded)),
+                     usd(sum(float(peak_by[r.get("name")]) if r.get("name") in peak_by else float((ech_by.get(r.get("name")) or {}).get("ech_cost_mo") if (ech_by.get(r.get("name")) or {}).get("ech_cost_mo") is not None else (ech_by.get(r.get("name")) or {}).get("ech_ecu_mo") or 0) for r in folded)),
                      usd(sum(float(((r.get("steps") or [None])[0] or {}).get("monthly") or 0) for r in folded))])
         tones.append("muted")
     return rows, tones, rows_in
@@ -4479,8 +4562,10 @@ def render_consolidation_html(acc: dict) -> str:
     warn_parts.append(_region_swap_cover(c))
     warn_parts.append(_stays_on_ech_cover(c))
     warn_parts.append(_compared_share_cover(c))
+    # Page 3: every ECH deployment with its bill and its serverless cost.
+    B.append(cost_table_section(acc))
     B.append(section("Quote warnings and notes", "".join(warn_parts) + bullets(cover_notes, columns=4), new_page=True))
-    # Page 3: every input written to the estimators.
+    # Every input written to the estimators.
     B.append(sizing_inputs_section(acc))
     # Pages 4 to 7: the cost at the ceiling (one project per deployment) and at the floor.
     B.extend(scenario_sections(acc, "ceiling"))

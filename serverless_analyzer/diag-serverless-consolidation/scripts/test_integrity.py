@@ -35,8 +35,10 @@ from _test_support import (  # noqa: E402
 
 
 def _cover_pages(html: str) -> str:
-    """Page 1 and page 2. The cover keeps the figures and the chart. Page 2 holds the quote warnings."""
-    return "<section class='sec newpage'>".join(html.split("<section class='sec newpage'>")[:2])
+    """The cover and the quote warnings. The cover keeps the figures and the chart. The cost-per-deployment page sits between them."""
+    parts = html.split("<section class='sec newpage'>")
+    warnings = next((part for part in parts[1:] if part.lstrip().startswith("<h2>Quote warnings and notes")), parts[1] if len(parts) > 1 else "")
+    return "<section class='sec newpage'>".join([parts[0], warnings])
 
 
 class EstimatorMonotoneTests(unittest.TestCase):
@@ -949,7 +951,7 @@ class ReviewRegressionTests(unittest.TestCase):
         cons = build_consolidation(acc, None)
         html = render_consolidation_html({**acc, "consolidation": cons})
         titles = re.findall(r"<h2>(.*?)</h2>", html)
-        self.assertEqual(titles[:2], ["Quote warnings and notes", "Sizing inputs used in the estimates"])
+        self.assertEqual(titles[:3], ["Cost per deployment", "Quote warnings and notes", "Sizing inputs used in the estimates"])
         # The cover is the reduction and the confidence score. The ECH, serverless and carried-over boxes are gone.
         cover = html.split("<section class='sec newpage'>", 1)[0]
         self.assertNotIn("Monthly ECH billed cost", cover)

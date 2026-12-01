@@ -985,3 +985,75 @@ class RetiredDecommissionedTests(unittest.TestCase):
         plain = _priced_row(base)
         self.assertNotIn("decommissioned", plain["detail"])
         self.assertFalse(plain.get("warning"))
+
+
+class CostByDeploymentTests(unittest.TestCase):
+    def acc(self):
+        return {
+            "ecu": {
+                "monthly": {"months": ["2026-09", "2026-10", "2026-11"], "partial_months": []},
+                "monthly_by_deployment": {"a": [100, 200, 400], "b": [0, 0, 100], "gone": [50, 0, 0], "stay": [10, 20, 30]},
+            },
+            "cloud": {"by_deployment": [{"name": "a", "region": "us-central1"}, {"name": "b", "region": "us-central1"}]},
+            "solutions": {"by_deployment": [
+                {"name": "a", "solution": "search", "platform": "ech"},
+                {"name": "b", "solution": "observability", "platform": "ech"},
+                {"name": "gone", "solution": "search", "platform": "ech"},
+                {"name": "stay", "solution": "search", "platform": "ech", "unsupported_region": {"region": "asia-east1"}},
+                {"name": "sl", "solution": "search", "platform": "serverless"},
+            ]},
+        }
+
+    def build(self, serverless_mo=900.0, ech=500.0):
+        from cost_table import cost_by_deployment
+        scope = {
+            "status": "complete",
+            "by_deployment_mo": {"a": 233.0, "b": 33.0, "gone": 17.0, "stay": 20.0},
+            "unpriced": [
+                {"name": "gone", "reason": "decommissioned, not in the admin console", "retired_before": "2026-11"},
+                {"name": "stay", "reason": "region not offered on Serverless (asia-east1), stays on ECH", "stays_on_ech": True},
+            ],
+        }
+        plan = {"rows": [
+            {"name": "a", "steps": [{"monthly": 600.0}, {"monthly": 400.0}]},
+            {"name": "b", "steps": [{"monthly": 250.0}, {"monthly": 250.0}]},
+        ]}
+        ml = {"by_deployment_mo": {"a": 50.0}}
+        savings = {"serverless_mo": serverless_mo, "ech_list_mo": ech, "ech_peak": {"month": "2026-11"}}
+        return cost_by_deployment(self.acc(), savings=savings, scope=scope, per_cluster_plan=plan, ml_read=ml)
+
+    def test_every_ech_deployment_has_a_row_and_serverless_projects_are_left_out(self):
+        t = self.build()
+        self.assertEqual({r["name"] for r in t["rows"]}, {"a", "b", "gone", "stay"})
+        by = {r["name"]: r for r in t["rows"]}
+        self.assertEqual((by["a"]["status"], by["b"]["status"], by["gone"]["status"], by["stay"]["status"]),
+                         ("priced", "priced", "decommissioned", "stays_on_ech"))
+        self.assertEqual(by["gone"]["note"], "decommissioned, billed nothing in 2026-11")
+
+    def test_a_priced_row_has_the_peak_month_bill_its_project_its_ml_and_the_gap(self):
+        a = {r["name"]: r for r in self.build()["rows"]}["a"]
+        self.assertEqual((a["ech_peak_mo"], a["project_mo"], a["ml_mo"], a["serverless_mo"], a["floor_mo"]), (400.0, 600.0, 50.0, 650.0, 400.0))
+        self.assertEqual(a["delta_mo"], -250.0)
+
+    def test_the_rows_reconcile_to_the_cover_or_say_they_do_not(self):
+        self.assertTrue(self.build(serverless_mo=900.0, ech=500.0)["reconciles"])  # 650 + 250 and 400 + 100
+        self.assertFalse(self.build(serverless_mo=1000.0, ech=500.0)["reconciles"])
+        self.assertFalse(self.build(serverless_mo=900.0, ech=450.0)["reconciles"])
+
+    def test_no_table_without_deployment_scoped_billing(self):
+        from cost_table import cost_by_deployment
+        self.assertIsNone(cost_by_deployment({}, savings={}, scope={"status": "unavailable"}, per_cluster_plan=None, ml_read=None))
+
+    def test_the_page_lists_every_deployment_and_its_totals(self):
+        from render_pdf import cost_table_section
+        t = self.build()
+        html = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": {"ech_list_mo": 500.0, "serverless_mo": 900.0}}})
+        self.assertIn("<h2>Cost per deployment</h2>", html)
+        for name in ("a", "b", "gone", "stay"):
+            self.assertIn(f">{name}<", html)
+        for text in ("1:1 project", "Stays on ECH", "Decommissioned", "Compared (1:1 projects)", "All ECH deployments", "ECH $/mo, Nov 2026"):
+            self.assertIn(text, html)
+        self.assertIn("The compared rows add to the cover", html)
+        bad = {**t, "reconciles": False}
+        self.assertIn("do not add to the cover", cost_table_section({"consolidation": {"cost_by_deployment": bad, "savings": {}}}))
+        self.assertEqual(cost_table_section({"consolidation": {}}), "")
