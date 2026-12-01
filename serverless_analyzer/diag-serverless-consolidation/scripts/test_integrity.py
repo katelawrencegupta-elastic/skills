@@ -1292,9 +1292,6 @@ class ReviewV4Tests(unittest.TestCase):
         self.assertEqual(admin_diags._parse_age("10d"), 10.0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ConfidenceTests(unittest.TestCase):
     """How much of the price was measured, as a question of its own."""
@@ -1352,10 +1349,13 @@ class ConfidenceTests(unittest.TestCase):
     def test_a_quote_can_pass_every_check_and_still_not_be_high(self):
         """Nothing failed, and none of the retention was measured. Both are true at once."""
         from quote_checks import integrity_score
-        recorded = integrity_score({"coverage": {
-            "bulk_gb_day": 10, "retention_policy_bulk_gb_day": 0,
-            "unrated": {"indices": 0, "store_gb": 0, "share_of_store": 0.0, "deployments": []},
-        }})
+        recorded = integrity_score({
+            "solutions": [{"solution": "observability", "has_workload": True, "direct": True, "serverless_mo": 100.0}],
+            "coverage": {
+                "bulk_gb_day": 10, "retention_policy_bulk_gb_day": 0,
+                "unrated": {"indices": 0, "store_gb": 0, "share_of_store": 0.0, "deployments": []},
+            },
+        })
         self.assertNotIn(False, [r["passed"] for r in recorded["checks"]])
         self.assertEqual(recorded["confidence"]["band"], "Low")
         self.assertEqual(recorded["confidence"]["drivers"][0]["check"], "Retention basis")
@@ -1404,3 +1404,7 @@ class ChatContractTests(unittest.TestCase):
 
     def test_a_passing_quote_still_gives_the_price(self):
         self.assertEqual(self._lines()[0], "Serverless $250/mo")
+
+
+if __name__ == "__main__":
+    unittest.main()

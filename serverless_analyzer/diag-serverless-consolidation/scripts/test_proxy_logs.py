@@ -138,9 +138,6 @@ class WorkloadTests(unittest.TestCase):
             pl.proxy_settings({"PROXY_LOGS_URL": "http://x", "PROXY_LOGS_API_KEY": "k"})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RetryTests(unittest.TestCase):
     def test_a_failing_span_is_split_until_it_reads(self):
@@ -287,3 +284,5 @@ class ComplexityRoundingTests(unittest.TestCase):
         self.assertEqual(search_sheet.sheet_complexity({"complexity_ms": 250.4, "complexity": "moderate"}, "Peak", notes), "moderate")
         self.assertEqual(search_sheet.sheet_complexity({"complexity_ms": 500.4, "complexity": "complex"}, "Peak", notes), "complex")
         self.assertEqual(search_sheet.sheet_complexity({"complexity_ms": 249.9, "complexity": "simple"}, "Peak", notes), "simple")
+if __name__ == "__main__":
+    unittest.main()

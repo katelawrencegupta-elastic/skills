@@ -194,9 +194,6 @@ class DocLintTests(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class NoRetentionDefaultTests(unittest.TestCase):
     """A retention month is measured or absent. No default age or month stands in for it."""
@@ -306,3 +303,5 @@ class SecurityGateFigureIsDocumentedTests(unittest.TestCase):
         untouched = security_readback({**base, "monthly_steady_state": 1150.0}, 12)
         self.assertEqual(untouched["cps_addon_monthly"], 0)                  # nothing folded: it is the cell
         self.assertNotIn("cps_addon_e73", untouched)
+if __name__ == "__main__":
+    unittest.main()

@@ -1368,9 +1368,6 @@ class OrgReportLayoutTests(unittest.TestCase):
         self.assertEqual(cell_range("Security Estimator", "Estimator_Reference!CB254"), "'Estimator_Reference'!CB254")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SearchYearAgreementTests(unittest.TestCase):
     """The Search read-back's steady annual is 12 x its monthly, on both Search paths."""
@@ -1455,3 +1452,5 @@ class EisReconciliationToleranceTests(unittest.TestCase):
         self.assertEqual(_ai_ml_window(self._acc([5.0, 4.0], 10.0), {"d"})["status"], "incomplete")      # 1.0 short
         self.assertEqual(_ai_ml_window(self._acc([5.0, 5.0], 10.0), {"d"})["status"], "complete")
         self.assertEqual(_ai_ml_window(self._acc([5.0, 4.99], 10.0), {"d"})["status"], "complete")       # inside 0.02
+if __name__ == "__main__":
+    unittest.main()
