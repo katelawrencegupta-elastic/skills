@@ -38,7 +38,7 @@ from consolidation_regional import (
     _replicate_by_region, _sync_plan_to_quote, recent_ech_months, recent_ech_months_priced,
 )
 from consolidation_eis import _apply_search_eis, _search_eis, ml_node_ecu
-from cost_table import cost_by_deployment
+from cost_table import cost_by_deployment, one_to_one_estimates
 from consolidation_headline import apply_one_to_one, apply_peak_month, ceiling_basis, headline_facts
 from serverless_regions import SERVERLESS_REGIONS_READ, SERVERLESS_REGIONS_URL, region_table_age_days, region_table_is_stale
 
@@ -1039,6 +1039,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "notes": notes,
     }
     _align_primary_cost_rec(acc, result["savings"], by_solution, option=pricing_model)
+    result["one_to_one_estimates"] = one_to_one_estimates(sz.get("deployment_plan"))
     result["cost_by_deployment"] = cost_by_deployment(
         acc, savings=savings, scope=scope, per_cluster_plan=result.get("per_cluster_plan"),
         ml_read=ml_read if ech_comparison_available else None,

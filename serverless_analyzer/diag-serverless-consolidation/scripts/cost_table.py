@@ -152,3 +152,27 @@ def cost_by_deployment(
             )
         ),
     }
+
+
+def one_to_one_estimates(plan: dict | None) -> list[dict]:
+    """The estimator sheets behind the one-project-per-deployment price, one per priced project.
+
+    Read from the ceiling bar of the deployment plan: each group with a sheet is one deployment's own project.
+    A project with no sheet (decommissioned, or no price came back) has no estimate and is left out.
+    """
+    bars = [bar for bar in ((plan or {}).get("bars") or []) if isinstance(bar, dict)]
+    ceiling = next((bar for bar in bars if str(bar.get("label")) == "Ceiling"), bars[0] if bars else None)
+    out: list[dict] = []
+    for group in (ceiling or {}).get("groups") or []:
+        if not isinstance(group, dict) or not group.get("url") or not group.get("monthly"):
+            continue
+        out.append({
+            "names": [str(n) for n in (group.get("names") or []) if n],
+            "solution": group.get("solution"),
+            "region": group.get("region"),
+            "monthly": _round(group.get("monthly")),
+            "annual_year1": _round(group.get("annual_year1")),
+            "annual_steady_state": _round(group.get("annual_steady_state")),
+            "url": group.get("url"),
+        })
+    return out

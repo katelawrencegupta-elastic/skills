@@ -4777,7 +4777,44 @@ def render_consolidation_html(acc: dict) -> str:
 
     # 6
     quotes = rc.get("quotes") or []
-    if quotes:
+    one_est = [e for e in (c.get("one_to_one_estimates") or []) if isinstance(e, dict) and e.get("url")] if one_to_one else []
+    if one_est:
+        # One project per deployment is the estimate: each project's own estimator sheet is linked. The floor is a
+        # hypothetical consolidation, so it is a calculation from its project prices and has no sheet link here.
+        _ml = float((c.get("ml_eis_carryover") or {}).get("monthly") or 0)
+        quote_rows = [
+            [
+                str(e.get("solution") or "").title(),
+                ", ".join(e.get("names") or []) + (f" ({e.get('region')})" if e.get("region") else ""),
+                usd(e.get("monthly")), usd(e.get("annual_year1")), usd(e.get("annual_steady_state")),
+                link(e.get("url"), "Open"),
+            ]
+            for e in one_est
+        ]
+        est_total = sum(float(e.get("monthly") or 0) for e in one_est)
+        quote_rows.append([f"Estimator total, {len(one_est)} projects", "one estimator sheet per project", usd(est_total), "—", "—", ""])
+        if _ml:
+            quote_rows.append(["ML capacity", "carried over as an EIS estimate", usd(_ml), "—", "—", ""])
+        quote_rows.append([
+            "Serverless total", f"the cover figure, one project per deployment ({pm.get('projects')} projects)", usd(sv.get("serverless_mo")),
+            usd(pm.get("annual_year1")) if pm.get("annual_year1") is not None else "—",
+            usd(pm.get("annual_steady_state")) if pm.get("annual_steady_state") is not None else "—", "",
+        ])
+        _fl = pm.get("floor") or {}
+        if _fl.get("serverless_mo") is not None:
+            _parts = " + ".join(usd(q.get("monthly")) for q in (_fl.get("quotes") or []) if q.get("monthly") is not None)
+            quote_rows.append([
+                "Floor, hypothetical", f"calculation, {_fl.get('projects')} projects: {_parts}" + (f" + ML {usd(_ml)}" if _ml else ""),
+                usd(_fl.get("serverless_mo")), "—", "—", "",
+            ])
+        card = ("<div class='card'><div class='hd'>Serverless estimators<span>the prices in this report</span></div>"
+                + table(
+                    ["Solution", "Estimator", "$ / mo", "Year 1", "Steady annual", ""],
+                    quote_rows,
+                    ["left", "left", "right", "right", "right", "left"],
+                )
+                + "</div>")
+    elif quotes:
         quote_rows = [
             [
                 q.get("solution", "").title(),

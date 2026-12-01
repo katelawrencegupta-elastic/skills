@@ -1075,3 +1075,20 @@ class CostByDeploymentTests(unittest.TestCase):
         bad = {**t, "reconciles": False}
         self.assertIn("do not add to the cover", cost_table_section({"consolidation": {"cost_by_deployment": bad, "savings": {}}}))
         self.assertEqual(cost_table_section({"consolidation": {}}), "")
+
+
+class OneToOneEstimatesTests(unittest.TestCase):
+    def test_each_priced_project_sheet_is_listed_and_unpriced_ones_are_left_out(self):
+        from cost_table import one_to_one_estimates
+        plan = {"bars": [
+            {"label": "Ceiling", "groups": [
+                {"names": ["a"], "solution": "search", "region": "us-central1", "monthly": 800.0, "annual_year1": 9600.0, "annual_steady_state": 9600.0, "url": "https://sheet/a"},
+                {"names": ["b"], "solution": "observability", "region": "us-central1", "monthly": 400.0, "url": "https://sheet/b"},
+                {"names": ["gone"], "solution": "search", "region": "europe-west1", "monthly": 0.0},
+                {"names": ["nosheet"], "solution": "search", "region": "europe-west1", "monthly": 90.0},
+            ]},
+            {"label": "Floor", "groups": [{"names": ["a", "b"], "solution": "search", "region": "us-central1", "monthly": 1000.0, "url": "https://sheet/floor"}]},
+        ]}
+        got = one_to_one_estimates(plan)
+        self.assertEqual([(e["names"], e["monthly"], e["url"]) for e in got], [(["a"], 800.0, "https://sheet/a"), (["b"], 400.0, "https://sheet/b")])
+        self.assertEqual(one_to_one_estimates(None), [])
