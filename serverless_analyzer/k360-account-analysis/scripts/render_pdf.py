@@ -3756,11 +3756,17 @@ def cost_table_section(acc: dict) -> str:
     def money(v) -> str:
         return "—" if v is None else usd(v)
 
+    def signed(v) -> str:
+        """A gap: a minus sign in front of the dollar sign when serverless costs more than ECH."""
+        if v is None:
+            return "—"
+        return f"−${abs(float(v)):,.0f}" if round(float(v)) < 0 else usd(v)
+
     headers = [
         "Deployment", "Solution · region", "Status",
         f"ECH $/mo, {peak_label}" if peak else "ECH $/mo",
         "ECH $/mo, 90-day avg", "Serverless project $/mo", "ML carried $/mo", "Serverless 1:1 $/mo",
-        "Floor share $/mo", "Reduction $/mo",
+        "Floor share incl. ML $/mo", "Reduction $/mo",
     ]
     align = ["left", "left", "left"] + ["right"] * 7
     rows, tones = [], []
@@ -3771,15 +3777,15 @@ def cost_table_section(acc: dict) -> str:
             r.get("name"), where, status,
             money(r.get("ech_peak_mo")), money(r.get("ech_avg_mo")), money(r.get("project_mo")),
             money(r.get("ml_mo")) if r.get("project_mo") is not None else "—",
-            money(r.get("serverless_mo")), money(r.get("floor_mo")),
-            money(r.get("delta_mo")),
+            money(r.get("serverless_mo")), money(r.get("floor_total_mo")),
+            signed(r.get("delta_mo")),
         ])
         tones.append(None if r.get("status") == "priced" else "muted")
     d_total = (totals.get("priced_ech_peak_mo") or 0) - (totals.get("priced_serverless_mo") or 0)
     rows.append([
         "Compared (1:1 projects)", "", "", money(totals.get("priced_ech_peak_mo")), money(totals.get("priced_ech_avg_mo")),
         money(totals.get("priced_project_mo")), money(totals.get("priced_ml_mo")), money(totals.get("priced_serverless_mo")),
-        money(totals.get("priced_floor_mo")), money(d_total),
+        money(totals.get("priced_floor_total_mo")), signed(d_total),
     ])
     tones.append(None)
     for label, peak_key, avg_key in (
@@ -3797,7 +3803,7 @@ def cost_table_section(acc: dict) -> str:
         f"ECH $/mo for {peak_label} is each deployment's own K360 billed cost in the month the cover compares, the highest of the last complete months. "
         "The 90-day average is the same deployment over the quote window.",
         "Serverless project $/mo is the estimator read-back for that deployment's own 1:1 project. ML carried is its ML-node ECU, an EIS estimate that is not an estimator read-back. "
-        "Floor share is its part of the floor project it would be packed into, split by stored GB (Search) or bulk GB/day (Observability and Security).",
+        "Floor share is its part of the floor project it would be packed into, split by stored GB (Search) or bulk GB/day (Observability and Security), plus the same ML capacity, so the column adds to the floor price on the floor page.",
         "Reduction is the deployment's ECH bill in that month minus its serverless 1:1 total. A negative figure means its project costs more than it bills on ECH today. "
         "A project's minimum capacity can make a small deployment cost more as its own project.",
     ]

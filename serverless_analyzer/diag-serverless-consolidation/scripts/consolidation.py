@@ -1042,6 +1042,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
     result["cost_by_deployment"] = cost_by_deployment(
         acc, savings=savings, scope=scope, per_cluster_plan=result.get("per_cluster_plan"),
         ml_read=ml_read if ech_comparison_available else None,
+        floor_serverless_mo=((pricing_model or {}).get("floor") or {}).get("serverless_mo"),
     )
     return result
 

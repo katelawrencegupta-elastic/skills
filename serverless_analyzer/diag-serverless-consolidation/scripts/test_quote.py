@@ -1033,12 +1033,29 @@ class CostByDeploymentTests(unittest.TestCase):
     def test_a_priced_row_has_the_peak_month_bill_its_project_its_ml_and_the_gap(self):
         a = {r["name"]: r for r in self.build()["rows"]}["a"]
         self.assertEqual((a["ech_peak_mo"], a["project_mo"], a["ml_mo"], a["serverless_mo"], a["floor_mo"]), (400.0, 600.0, 50.0, 650.0, 400.0))
+        self.assertEqual(a["floor_total_mo"], 450.0)  # the floor share plus the same ML capacity
         self.assertEqual(a["delta_mo"], -250.0)
 
     def test_the_rows_reconcile_to_the_cover_or_say_they_do_not(self):
         self.assertTrue(self.build(serverless_mo=900.0, ech=500.0)["reconciles"])  # 650 + 250 and 400 + 100
         self.assertFalse(self.build(serverless_mo=1000.0, ech=500.0)["reconciles"])
         self.assertFalse(self.build(serverless_mo=900.0, ech=450.0)["reconciles"])
+
+    def test_the_floor_column_adds_to_the_floor_price_with_the_ml_capacity(self):
+        from cost_table import cost_by_deployment
+        t = self.build()
+        self.assertEqual(t["totals"]["priced_floor_total_mo"], 700.0)  # 400 + 250 floor shares plus 50 ML
+        base = dict(acc=self.acc())
+        for floor_mo, expected in ((700.0, True), (650.0, False)):
+            built = cost_by_deployment(
+                self.acc(), savings={"serverless_mo": 900.0, "ech_list_mo": 500.0, "ech_peak": {"month": "2026-11"}},
+                scope={"status": "complete", "by_deployment_mo": {"a": 1, "b": 1, "gone": 1, "stay": 1}, "unpriced": [
+                    {"name": "gone", "reason": "decommissioned, not in the admin console"},
+                    {"name": "stay", "reason": "region not offered", "stays_on_ech": True}]},
+                per_cluster_plan={"rows": [{"name": "a", "steps": [{"monthly": 600.0}, {"monthly": 400.0}]}, {"name": "b", "steps": [{"monthly": 250.0}, {"monthly": 250.0}]}]},
+                ml_read={"by_deployment_mo": {"a": 50.0}}, floor_serverless_mo=floor_mo,
+            )
+            self.assertEqual(built["reconciles"], expected)
 
     def test_no_table_without_deployment_scoped_billing(self):
         from cost_table import cost_by_deployment
@@ -1054,6 +1071,7 @@ class CostByDeploymentTests(unittest.TestCase):
         for text in ("1:1 project", "Stays on ECH", "Decommissioned", "Compared (1:1 projects)", "All ECH deployments", "ECH $/mo, Nov 2026"):
             self.assertIn(text, html)
         self.assertIn("The compared rows add to the cover", html)
+        self.assertIn("−$250", html)  # a's project costs more than it bills in the peak month: the minus sign is kept
         bad = {**t, "reconciles": False}
         self.assertIn("do not add to the cover", cost_table_section({"consolidation": {"cost_by_deployment": bad, "savings": {}}}))
         self.assertEqual(cost_table_section({"consolidation": {}}), "")
