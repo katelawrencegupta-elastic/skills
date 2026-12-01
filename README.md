@@ -221,9 +221,10 @@ Examples: `status update GE Vernova 3m`, `status update Merck 2w googledoc=y`. T
 
 **How it works**
 
-1. **One pipeline run** of `serverless_analyzer/diag-serverless-consolidation/scripts/run_consolidation.py`. It reuses the account-summary fetch, then pulls and prices the bundles. `--diags-dir` reuses zips already on disk. `--lookback-days` sets the quote window, 90 by default.
-2. **One sheet per solution per region, one PDF.** Each sheet is written at the rounded-up index average, and there is no second fleet-wide sheet and no 30-day read. The deployment-count bars are priced at that same month.
-3. **Quote the read-back.** Show the arithmetic beside D38 (Observability), E74 (Security), or the Search sheet's performant total, G110. The metered-rate table and the search-power chart are shown beside that quote, never added to it. Deployments with no bundle add no ingest and are left off both sides of the comparison.
+1. **One pipeline run** of `serverless_analyzer/diag-serverless-consolidation/scripts/run_consolidation.py`. It reuses the account-summary fetch, then pulls and prices the bundles. `--diags-dir` reuses zips already on disk; zips older than 30 days by file date are flagged as `stale_diagnostic_bundles`. `--lookback-days` sets the quote window, 90 by default.
+2. **One project per deployment by default, floor kept as an option.** The headline is one serverless project per ECH deployment, plus the ML capacity carried over. The consolidated floor (one project per solution and region) is shown beside it, and becomes the headline only when a project at the ceiling has no price.
+3. **One sheet per solution per region, one PDF.** Each sheet is written at the rounded-up index average, and there is no second fleet-wide sheet and no 30-day read. The deployment-count bars are priced at that same month.
+4. **Quote the read-back.** Show the arithmetic beside D38 (Observability), E74 (Security), or the Search sheet's performant total, G110. The metered-rate table and the search-power chart are shown beside that quote, never added to it. Deployments with no bundle add no ingest and are left off both sides of the comparison.
 
 **Maintain:** Workflow rules live in `SKILL.md`. The arithmetic is `references/calculations.md`. The cell map is `references/sizing-cells.md`. Setup stays in `serverless_analyzer/k360-account-analysis/references/setup.md`. The quote scripts live in this skill. The account fetch stays in `serverless_analyzer/k360-account-analysis`.
 

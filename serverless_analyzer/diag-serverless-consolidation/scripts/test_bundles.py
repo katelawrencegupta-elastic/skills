@@ -20,7 +20,7 @@ sys.path.insert(0, str(K360))
 
 from admin_diags import _user_index, analyze_bundle, quoted_index_bytes  # noqa: E402
 from consolidation import build_consolidation  # noqa: E402
-from diag_account import _sheet_months, apply_diagnostics  # noqa: E402
+from diag_account import apply_diagnostics  # noqa: E402
 from diag_inputs import index_retention_basis, index_retention_months, summarize, whole_months  # noqa: E402
 from quote_checks import echo_gate, integrity_score  # noqa: E402
 from size_serverless import _sheet_retention, push_cells  # noqa: E402
@@ -119,10 +119,9 @@ class RetentionTests(unittest.TestCase):
         year = summarize([{"name": "a", "bulk_gb_day": 10, "retention_days": 365, "store_gb": 1}])
         self.assertEqual(year["months_written"], 12)
         self.assertEqual(year["observability_cells"]["G11_retention_months"], 12)
-        self.assertEqual(_sheet_months(365 / 30.416), 12)
         self.assertEqual(whole_months(365 / 30.416), 12)
         self.assertEqual(_sheet_retention(365 / 30.416), 12)
-        self.assertEqual(_sheet_months(31 / 30.416), 2)
+        self.assertEqual(whole_months(31 / 30.416), 2)
         self.assertEqual(whole_months(61 / 30.416), 3)
         self.assertEqual(_sheet_retention(30 / 30.416), 1)
 

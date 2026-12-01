@@ -292,6 +292,31 @@ class DegradationDisclosureTests(unittest.TestCase):
         self.assertEqual([row["code"] for row in limits], ["sheets_venv_missing"])
         self.assertEqual(limits[0]["severity"], "high")
 
+    def test_note_limit_keeps_a_second_cause_for_the_same_code(self):
+        import run_consolidation as rc
+        acc = {"sizing": {}}
+        rc.note_limit(acc, "diagnostic_pull_failed", "org A failed", "medium")
+        rc.note_limit(acc, "diagnostic_pull_failed", "org B failed", "high")
+        rc.note_limit(acc, "diagnostic_pull_failed", "org B failed", "high")
+        limits = acc["sizing"]["diagnostics"]["estimation_limits"]
+        self.assertEqual(len(limits), 1)
+        self.assertEqual(limits[0]["detail"], "org A failed | org B failed")
+        self.assertEqual(limits[0]["severity"], "high")
+
+    def test_an_empty_quote_does_not_pass_integrity(self):
+        from quote_checks import integrity_score
+        empty = integrity_score({})
+        self.assertFalse(empty["passed"])
+        self.assertIn("Quote priced", [r["check"] for r in empty["checks"] if r["passed"] is False])
+        self.assertTrue(integrity_score({"solutions": [{"solution": "observability", "has_workload": True, "direct": True, "serverless_mo": 100.0}]})["passed"])
+
+    def test_money_reads_us_formats_only(self):
+        from quote_checks import money
+        self.assertEqual(money("$1,234.50"), 1234.5)
+        self.assertEqual(money("($1,234)"), -1234.0)
+        for bad in ("1e3", "1,2,3", "1.234,50", "-$-5", "12-", "abc"):
+            self.assertIsNone(money(bad), bad)
+
     def test_note_limit_accepts_a_sizing_block_directly(self):
         import run_consolidation as rc
         sz = {"diagnostics": {"estimation_limits": []}}
@@ -730,7 +755,7 @@ class PhaseGuardTests(unittest.TestCase):
         self.assertTrue(ok["passed"])
 
     def test_a_short_window_or_a_restarted_counter_warns_and_keeps_the_quote(self):
-        over = integrity_score({"coverage": {
+        over = integrity_score({"solutions": [{"solution": "observability", "has_workload": True, "direct": True, "serverless_mo": 100.0}], "coverage": {
             "bulk_gb_day": 100,
             "bulk_short_window_gb_day": 60,
             "bulk_restart_gb_day": 40,
@@ -744,7 +769,7 @@ class PhaseGuardTests(unittest.TestCase):
         self.assertTrue(rows["Counter age"]["warning"])
         self.assertTrue(rows["Counter age"]["passed"])
         self.assertIn("restarted bulk counter", rows["Counter age"]["detail"])
-        under = integrity_score({"coverage": {
+        under = integrity_score({"solutions": [{"solution": "observability", "has_workload": True, "direct": True, "serverless_mo": 100.0}], "coverage": {
             "bulk_gb_day": 100,
             "bulk_short_window_gb_day": 10,
             "bulk_restart_gb_day": 10,

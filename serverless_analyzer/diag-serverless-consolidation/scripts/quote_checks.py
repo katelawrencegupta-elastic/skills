@@ -46,16 +46,22 @@ def money(value) -> float | None:
     if not text:
         return None
     negative = text.startswith("(") and text.endswith(")")
-    cleaned = re.sub(r"[^\d.\-]", "", text)
-    if not cleaned or cleaned in {"-", ".", "-."}:
+    if negative:
+        text = text[1:-1].strip()
+    # US-formatted figures only: optional sign and $, comma thousands in groups of three, optional decimals.
+    # Anything else (1e3, 1,2,3, 1.234,50) is unreadable, not a number with the stray characters removed.
+    if not _MONEY_TEXT.fullmatch(text):
         return None
     try:
-        number = float(cleaned)
-    except ValueError:
+        number = float(re.sub(r"[$,%\s]", "", text))
+    except ValueError:  # a sign on both sides of the $
         return None
     if negative and number > 0:
         return -number
     return number
+
+
+_MONEY_TEXT = re.compile(r"-?\s*\$?\s*-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*%?")
 
 
 def ingest_echo(readback: dict):
@@ -866,12 +872,13 @@ def integrity_score(facts: dict) -> dict:
 
     The quote passes only when every scored check passes its own bar: 100% of
     the checks, whatever the mean is. One failed check fails the quote. Rate
-    window, Counter age, Rated ingest, Region fidelity, Retention basis, and
+    window, Counter age, Rated ingest, Region fidelity, Retention basis,
     Retention month, and Search regions quoted warn and do not fail the quote: the first two when their
     share is above 25%, Rated ingest when unrated store is above 10%, Region
     fidelity when a sheet was written to a substitute region, Retention basis
-    when more than 10% of bulk sits at the 30-day assumed age, and Retention
-    month when the written month is the default rather than the index average.
+    when more than 10% of local store has no retention age, and Retention
+    month when no month could be ascertained. A quote with no price at all
+    fails "Quote priced" instead of passing on Line agreement alone.
     Each names a weakness in the inputs or in where a sheet was written, not a
     dollar that was read back wrong.
     The score is the mean and is reported beside that verdict. It
@@ -901,6 +908,10 @@ def integrity_score(facts: dict) -> dict:
         _share_limit_row("Counter age", coverage, "bulk_restart_gb_day", COUNTER_AGE_MAX_SHARE, "from a restarted bulk counter", blocks_quote=False),
         _billing_window_row(facts.get("billing_window")),
     ]
+    # With no price anywhere, "Line agreement" ($0 = $0) is the only scored check and would pass an empty quote.
+    solutions = list(facts.get("solutions") or [])
+    if not (float(facts.get("headline_monthly") or 0) > 0 or any(float(s.get("serverless_mo") or 0) > 0 for s in solutions)):
+        checks.append(_integrity_row("Quote priced", 0.0, False, "No solution and no headline carries a monthly price, so there is no quote to verify."))
     applicable = [row for row in checks if row.get("passed") is not None]
     scored = [row["score"] for row in applicable if row.get("score") is not None]
     score = None if not scored else round(sum(scored) / len(scored), 3)

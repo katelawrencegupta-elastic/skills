@@ -19,6 +19,11 @@ ACTIVE_HOURS = proxy_logs.HOURS_PER_MONTH
 BYTES_PER_GB = 1e9
 SECONDS_PER_DAY = 86400.0
 SOURCE = "service-proxy-requests"
+# A region whose Search indices are plain (no data stream, write alias or rollover) has no bulk rate in the
+# bundles. Its traffic is still measured from the proxy logs, so the region is quoted with ingest at this
+# floor (docs/s, effectively nil) and flagged, rather than dropped. The quote then understates ingest.
+NO_BULK_DOCS_PER_SEC = 0.01
+NO_BULK_SOURCE = "diagnostics_no_bulk_floor"
 
 
 def search_region_rows(acc: dict) -> dict[str, dict]:
@@ -44,18 +49,28 @@ def search_region_rows(acc: dict) -> dict[str, dict]:
 
 
 def ingest_from_diagnostics(row: dict) -> dict:
-    """docs/s, average document bytes and active hours from a region's bundles."""
-    bytes_per_sec = row["daily_raw_gb"] * BYTES_PER_GB / SECONDS_PER_DAY
-    if bytes_per_sec <= 0 or row["docs_count"] <= 0 or row["store_bytes"] <= 0:
-        raise ValueError("the diagnostics show no bulk ingest, or no documents to size an average document from")
+    """docs/s, average document bytes and active hours from a region's bundles.
+
+    With no measured bulk rate the average document still comes from local store over documents, and
+    docs/s is the NO_BULK_DOCS_PER_SEC floor with `ingest_unmeasured` set. Without store and documents
+    there is nothing to size a document from, and that is refused.
+    """
+    if row["docs_count"] <= 0 or row["store_bytes"] <= 0:
+        raise ValueError("the diagnostics show no documents to size an average document from")
     avg_doc = row["store_bytes"] / row["docs_count"]
-    return {
-        "docs_per_sec": bytes_per_sec / avg_doc,
+    bytes_per_sec = row["daily_raw_gb"] * BYTES_PER_GB / SECONDS_PER_DAY
+    unmeasured = bytes_per_sec <= 0
+    docs_per_sec = NO_BULK_DOCS_PER_SEC if unmeasured else bytes_per_sec / avg_doc
+    out = {
+        "docs_per_sec": docs_per_sec,
         "avg_doc_bytes": round(avg_doc, 1),
         "active_hours_mo": ACTIVE_HOURS,
-        "bytes_per_sec": round(bytes_per_sec, 1),
-        "source": "diagnostics",
+        "bytes_per_sec": round(docs_per_sec * avg_doc if unmeasured else bytes_per_sec, 1),
+        "source": NO_BULK_SOURCE if unmeasured else "diagnostics",
     }
+    if unmeasured:
+        out["ingest_unmeasured"] = True
+    return out
 
 
 def _telemetry(status: str, window: dict | None, reason: str | None = None) -> dict:
@@ -126,7 +141,8 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
     idle = max(0.0, round(100.0 - float(peak["pct_hours_mo"]) - float(nonpeak["pct_hours_mo"]), 2))
     out.update({
         "search": {"peak": peak, "nonpeak": nonpeak, "idle_pct_hours_mo": idle},
-        "ingest": {"docs_per_sec": dps, "avg_doc_bytes": round(bps / dps, 1), "active_hours_mo": ACTIVE_HOURS, "source": "diagnostics"},
+        "ingest": {"docs_per_sec": dps, "avg_doc_bytes": round(bps / dps, 1), "active_hours_mo": ACTIVE_HOURS, "source": "diagnostics",
+                   **({"ingest_unmeasured": True} if any(b["ingest"].get("ingest_unmeasured") for b in good) else {})},
         "window_days": first["window_days"], "window_start": first["window_start"], "window_end": first["window_end"],
         "quote_window_telemetry": _telemetry("complete", first),
     })

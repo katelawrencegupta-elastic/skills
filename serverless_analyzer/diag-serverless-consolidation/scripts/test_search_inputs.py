@@ -54,9 +54,20 @@ class RegionRowTests(unittest.TestCase):
         self.assertAlmostEqual(ing["docs_per_sec"] * ing["avg_doc_bytes"], ing["bytes_per_sec"], places=1)
         self.assertEqual(ing["active_hours_mo"], 730)
 
-    def test_no_bulk_is_refused_not_invented(self):
+    def test_no_bulk_rate_uses_the_floor_and_is_flagged(self):
+        ing = si.ingest_from_diagnostics(si.search_region_rows(acc())["europe-west1"])
+        self.assertEqual(ing["docs_per_sec"], si.NO_BULK_DOCS_PER_SEC)
+        self.assertEqual(ing["avg_doc_bytes"], 10.0)  # store bytes over documents, still measured
+        self.assertTrue(ing["ingest_unmeasured"])
+        self.assertEqual(ing["source"], si.NO_BULK_SOURCE)
+
+    def test_measured_bulk_is_not_flagged(self):
+        ing = si.ingest_from_diagnostics(si.search_region_rows(acc())["us-central1"])
+        self.assertNotIn("ingest_unmeasured", ing)
+
+    def test_no_documents_is_refused_not_invented(self):
         with self.assertRaises(ValueError):
-            si.ingest_from_diagnostics(si.search_region_rows(acc())["europe-west1"])
+            si.ingest_from_diagnostics({"daily_raw_gb": 0.0, "store_bytes": 0, "docs_count": 0})
 
 
 class WorkloadTests(unittest.TestCase):

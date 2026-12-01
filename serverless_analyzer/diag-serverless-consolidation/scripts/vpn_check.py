@@ -12,7 +12,6 @@ import ssl
 import subprocess
 from pathlib import Path
 
-APP_MARK = "Aviatrix VPN Client.app"
 DEFAULT_HOST = "admin.found.no"
 
 
