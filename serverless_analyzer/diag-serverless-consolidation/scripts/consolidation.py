@@ -38,7 +38,7 @@ from consolidation_regional import (
     _replicate_by_region, _sync_plan_to_quote, recent_ech_months, recent_ech_months_priced,
 )
 from consolidation_eis import _apply_search_eis, _search_eis, ml_node_ecu
-from consolidation_headline import apply_one_to_one, ceiling_basis, headline_facts
+from consolidation_headline import apply_one_to_one, apply_peak_month, ceiling_basis, headline_facts
 from serverless_regions import SERVERLESS_REGIONS_READ, SERVERLESS_REGIONS_URL, region_table_age_days, region_table_is_stale
 
 # consolidation.py is also the façade the runner, the renderers and the tests import from.
@@ -815,6 +815,16 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         savings, region_support, basis, ml_eis_mo, floor_lines,
         floor_projects=plan_bars[-1].get("projects") if plan_bars else None,
     )
+    # The headline ECH is the highest of the last complete months, not their average.
+    if scope and scope.get("status") == "complete" and scope.get("scope") == "priced":
+        peak = apply_peak_month(savings, region_support, pricing_model, priced_months)
+        if peak:
+            priced_months["headline_basis"] = "peak_complete_month"
+            notes.append(
+                f"ECH in the comparison is the highest of the last {len(peak['months'])} complete months, {peak['month']} "
+                f"${peak['cost']:,.0f}/mo, not their average (${float(peak['window_avg_mo']):,.0f}/mo over the quote window). "
+                "The serverless estimate is sized on the current measured workload, and the bill grew over the window."
+            )
     if pricing_model["model"] == "1to1":
         floor_opt = pricing_model["floor"]
         notes.append(

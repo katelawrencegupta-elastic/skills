@@ -259,7 +259,11 @@ def _scope_reminder(c: dict) -> str | None:
         return None
     return (
         f"The figures on this page cover every deployment on the roster, {usd(scope.get('window_mo'))}/mo billed in the window. "
-        f"The cover compares {usd(scope.get('in_comparison_mo'))}/mo of it."
+        + (
+            f"The cover compares {usd(((c or {}).get('savings') or {}).get('ech_list_mo'))}/mo of it, the peak month ({_month_label(((c or {}).get('savings') or {}).get('ech_peak', {}).get('month'))})."
+            if isinstance(((c or {}).get("savings") or {}).get("ech_peak"), dict) else
+            f"The cover compares {usd(scope.get('in_comparison_mo'))}/mo of it."
+        )
     )
 
 
@@ -290,6 +294,12 @@ def _scope_note(c: dict) -> str | None:
             f"ECH billed cost here is the {_count_label(scope.get('priced_deployments'), 'deployment')} that got a serverless price: "
             f"{usd(scope.get('in_comparison_mo'))}/mo of the {usd(scope.get('window_mo'))}/mo billed in the window."
         )
+        peak = ((c or {}).get("savings") or {}).get("ech_peak")
+        if isinstance(peak, dict):
+            note += (
+                f" The cover compares the peak month, {_month_label(peak.get('month'))}, at {usd(peak.get('cost'))}/mo for those deployments, "
+                f"not the {usd(scope.get('in_comparison_mo'))}/mo window average."
+            )
         return note + (" Not compared: " + "; ".join(left) + "." if left else " Nothing was left out.")
     note = f"ECH billed cost here is the whole billing window, {usd(scope.get('in_comparison_mo'))}/mo"
     if not scope.get("keep_serverless_spend") and float(scope.get("serverless_mo") or 0) > 0:
@@ -2168,7 +2178,7 @@ def _stays_on_ech_cover(c: dict) -> str:
         carry = (
             f"<div style='margin-top:6px'><b>How it carries over:</b> it keeps billing on ECH at the same cost. "
             f"With the serverless estimate, the quoted workload plus this part costs {usd(ws.get('serverless_plus_stays_mo'))}/mo "
-            f"({usd((ws.get('serverless_plus_stays_mo') or 0) - total)} serverless + {usd(total)} ECH), "
+            f"({usd((ws.get('serverless_plus_stays_mo') or 0) - (ws.get('stays_mo') if ws.get('stays_mo') is not None else total))} serverless + {usd(ws.get('stays_mo') if ws.get('stays_mo') is not None else total)} ECH), "
             f"against {usd(ws.get('ech_today_mo'))}/mo on ECH today: a {usd(abs(delta))}/mo {word}"
             + (f" ({abs(float(ws['delta_pct'])):.1f}%)" if ws.get("delta_pct") is not None else "")
             + ".</div>"
@@ -4127,6 +4137,9 @@ def render_consolidation_html(acc: dict) -> str:
         chart_title = "ECH cost today vs. the serverless estimate"
         ech_cat = "ECH at contract rate" if sv.get("cost_mo") is not None else "ECH billed cost"
         svl_cat = "Serverless estimate"
+    peak_block = sv.get("ech_peak") if isinstance(sv.get("ech_peak"), dict) else None
+    if peak_block:
+        window = f"peak of the last {len(peak_block.get('months') or [])} complete months, {_month_label(peak_block.get('month'))}"
     cover_rate = _contract_usd_per_ecu(cr) if sv.get("cost_mo") is not None else None
     if sv.get("cost_mo") is not None:
         list_mo = float(sv.get("serverless_mo") or 0)
@@ -4244,7 +4257,7 @@ def render_consolidation_html(acc: dict) -> str:
         grey = [float((month_rows.get(str(r.get("month"))) or {}).get("unvalidated") or 0) * usd_per_ecu for r in recent]
         stay = [float((month_rows.get(str(r.get("month"))) or {}).get("stays_on_ech") or 0) * usd_per_ecu for r in recent]
         support = c.get("region_support") or {}
-        stay_after = float(support.get("stays_on_ech_mo") or 0) * usd_per_ecu
+        stay_after = float(((support.get("with_stays") or {}).get("stays_mo")) if (support.get("with_stays") or {}).get("stays_mo") is not None else (support.get("stays_on_ech_mo") or 0)) * usd_per_ecu
         scope_unpriced = [u for u in ((c.get("ech_scope") or {}).get("unpriced") or []) if isinstance(u, dict)]
         grey_after = (
             sum(float(u.get("ecu_mo") or 0) for u in scope_unpriced if u.get("reason") == "no diagnostic bundle")
@@ -4403,6 +4416,13 @@ def render_consolidation_html(acc: dict) -> str:
             ("The serverless estimate is " + " plus ".join(quote_bits) + ".") if quote_bits else (solo_line if one_to_one else "The serverless estimate is the estimator read-back."),
             figure_line,
             "The deployment-scoped comparison of the quote window is unavailable because daily deployment billing could not be verified. It is not the figure on this page.",
+        ]
+    elif peak_block:
+        cover_notes = [
+            f"Billed: the K360 billing cost field for the highest of the last {len(peak_block.get('months') or [])} complete months, "
+            f"{_month_label(peak_block.get('month'))}, not their average (the {int(quote_days or 90)}-day average is {usd(peak_block.get('window_avg_mo'))}/mo). "
+            f"No contract rate is applied to it. Estimate: the serverless estimators at list. The {_delta_word(sv.get('list_mo'))} is ECH billed cost minus that estimate.",
+            ("The serverless estimate is " + " plus ".join(quote_bits) + ".") if quote_bits else solo_line,
         ]
     elif quote_days:
         cover_notes = [

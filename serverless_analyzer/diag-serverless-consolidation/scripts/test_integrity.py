@@ -893,8 +893,9 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn("asia-east1", cover)
         # How it carries over: serverless plus the part that stays, against ECH today including that part.
         ws = support["with_stays"]
-        self.assertAlmostEqual(ws["serverless_plus_stays_mo"], cons["savings"]["serverless_mo"] + support["stays_on_ech_mo"], places=1)
-        self.assertAlmostEqual(ws["ech_today_mo"], cons["savings"]["ech_list_mo"] + support["stays_on_ech_mo"], places=1)
+        # Both sides are the peak month's ECH that stays, the month the headline compares.
+        self.assertAlmostEqual(ws["serverless_plus_stays_mo"], cons["savings"]["serverless_mo"] + ws["stays_mo"], places=1)
+        self.assertAlmostEqual(ws["ech_today_mo"], cons["savings"]["ech_list_mo"] + ws["stays_mo"], places=1)
         self.assertIn("How it carries over", cover)
         # The carried-over ECH is part of the total monthly spend: the after bar and its table row on the cover.
         self.assertIn("After consolidation", cover)
@@ -1127,7 +1128,7 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertIn(f">${total:,.0f}<", cover)
         support = cons["region_support"]
         grey = sum(u["ecu_mo"] for u in cons["ech_scope"]["unpriced"] if u["reason"] == "no diagnostic bundle")
-        after = cons["savings"]["serverless_mo"] + support["stays_on_ech_mo"] + grey
+        after = cons["savings"]["serverless_mo"] + support["with_stays"]["stays_mo"] + grey
         self.assertIn(f">${after:,.0f}<", cover)
 
     def test_chat_links_the_consolidation_pdf_not_the_account_pdf(self):

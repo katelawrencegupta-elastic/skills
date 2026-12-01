@@ -699,7 +699,11 @@ class EchScopeTests(unittest.TestCase):
         self.assertEqual((scope["priced_deployments"], scope["unpriced_deployments"]), (2, 1))
         self.assertAlmostEqual(scope["priced_share_pct"], 75.0, places=1)          # 6 of the 8 a day that ECH deployments bill
         sv = cons["savings"]
-        self.assertAlmostEqual(sv["ech_list_mo"], 6 * month, places=1)
+        # The headline ECH is the highest of the last complete months, the window average stays beside it.
+        self.assertAlmostEqual(sv["ech_window_mo"], 6 * month, places=1)
+        peak = max(row["cost"] for row in cons["ech_recent_months_priced"]["months"])
+        self.assertAlmostEqual(sv["ech_list_mo"], peak, places=2)
+        self.assertGreaterEqual(sv["ech_list_mo"], sv["ech_window_mo"] - 1e-6)
         self.assertAlmostEqual(sv["list_mo"], sv["ech_list_mo"] - sv["serverless_mo"], places=2)
         self.assertAlmostEqual(cons["basis"]["ech_window_ecu"], 10 * month, places=1)
         # 75% is under the 90% bar: the check fails, and one failed check fails the quote.
@@ -898,3 +902,86 @@ class ReconciliationWindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PeakMonthHeadlineTests(unittest.TestCase):
+    MONTHS = {"months": [
+        {"month": "2026-09", "cost": 685.03, "stays_on_ech": 2425.09},
+        {"month": "2026-10", "cost": 8138.43, "stays_on_ech": 3570.92},
+        {"month": "2026-11", "cost": 14256.55, "stays_on_ech": 4544.05},
+    ]}
+
+    def build(self):
+        savings = {"serverless_mo": 10036.27, "ech_list_mo": 7792.18, "list_mo": -2244.09, "list_pct": -28.8}
+        support = {"stays_on_ech_mo": 3534.91, "with_stays": {"old": True}}
+        model = {"floor": {"serverless_mo": 7623.51, "list_mo": 168.67, "with_stays": {"old": True}}}
+        return savings, support, model
+
+    def test_headline_is_the_peak_month_not_the_average(self):
+        from consolidation_headline import apply_peak_month
+        savings, support, model = self.build()
+        peak = apply_peak_month(savings, support, model, self.MONTHS)
+        self.assertEqual(peak["month"], "2026-11")
+        self.assertEqual(savings["ech_list_mo"], 14256.55)
+        self.assertEqual(savings["ech_window_mo"], 7792.18)
+        self.assertAlmostEqual(savings["list_mo"], 14256.55 - 10036.27, places=2)
+        self.assertGreater(savings["list_mo"], 0)  # a reduction against the peak, an increase against the average
+        self.assertAlmostEqual(savings["list_pct"], 29.6, places=1)
+
+    def test_with_stays_and_the_floor_use_the_same_month(self):
+        from consolidation_headline import apply_peak_month
+        savings, support, model = self.build()
+        apply_peak_month(savings, support, model, self.MONTHS)
+        self.assertAlmostEqual(support["with_stays"]["ech_today_mo"], 14256.55 + 4544.05, places=2)
+        self.assertAlmostEqual(support["with_stays"]["serverless_plus_stays_mo"], 10036.27 + 4544.05, places=2)
+        self.assertAlmostEqual(model["floor"]["list_mo"], 14256.55 - 7623.51, places=2)
+        self.assertEqual(support["stays_on_ech_mo"], 3534.91)  # the per-deployment callout keeps its own figure
+
+    def test_nothing_changes_without_priced_months(self):
+        from consolidation_headline import apply_peak_month
+        savings, support, model = self.build()
+        before = dict(savings)
+        self.assertIsNone(apply_peak_month(savings, support, model, {"months": []}))
+        self.assertEqual(savings, before)
+
+
+class BillingWindowPeakTests(unittest.TestCase):
+    def test_an_unstable_window_passes_when_the_headline_is_the_peak_month(self):
+        from quote_checks import _billing_window_row
+        months = [{"month": "2026-09", "cost": 685.03}, {"month": "2026-10", "cost": 8138.43}, {"month": "2026-11", "cost": 14256.55}]
+        unstable = {"months": months, "stable": False}
+        self.assertFalse(_billing_window_row(unstable)["passed"])
+        peak = _billing_window_row({**unstable, "headline_basis": "peak_complete_month"})
+        self.assertTrue(peak["passed"])
+        self.assertIn("highest month", peak["detail"])
+
+
+class RetiredDecommissionedTests(unittest.TestCase):
+    ECU = {
+        "monthly": {"months": ["2026-09", "2026-10", "2026-11", "2026-12"], "partial_months": ["2026-12"]},
+        "monthly_by_deployment": {"old": [900, 400, 0, 0], "still": [200, 210, 220, 0], "live": [0, 0, 500, 0]},
+    }
+
+    def test_only_a_bill_that_stopped_before_the_latest_complete_month_is_retired(self):
+        from consolidation_scope import _latest_complete_month, _stopped_before
+        month = _latest_complete_month(self.ECU)
+        self.assertEqual(month, "2026-11")
+        self.assertTrue(_stopped_before(self.ECU, "old", month))
+        self.assertFalse(_stopped_before(self.ECU, "still", month))  # billed in the latest month
+        self.assertFalse(_stopped_before(self.ECU, "missing", month))  # unknown is not retired
+        self.assertFalse(_stopped_before(self.ECU, "old", None))
+
+    def test_the_priced_share_leaves_them_out_and_says_so(self):
+        from quote_checks import _priced_row
+        base = {"status": "complete", "share_pct": 97.2, "min_pct": 90.0, "priced": 10, "unpriced": 6, "unpriced_mo": 4366.0,
+                "names": ["still"]}
+        retired = {"latest_complete_month": "2026-11", "names": ["a", "b", "c", "d", "e"], "mo": 4143.0}
+        row = _priced_row({**base, "retired": retired})
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertIn("5 decommissioned deployments", row["detail"])
+        self.assertIn("billed nothing in 2026-11", row["detail"])
+        self.assertIn("1 deployment has no price, $223/mo", row["detail"])
+        plain = _priced_row(base)
+        self.assertNotIn("decommissioned", plain["detail"])
+        self.assertFalse(plain.get("warning"))
