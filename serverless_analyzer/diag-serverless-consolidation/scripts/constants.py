@@ -77,3 +77,6 @@ CONFIDENCE_MODERATE = 0.60
 # up to 250 ms is simple, 250 to 500 moderate, over 500 complex.
 SIMPLE_MAX_MS = 250.0
 MODERATE_MAX_MS = 500.0
+
+# A diagnostic bundle is a snapshot. Zips older than this are priced with a stale_diagnostic_bundles limit.
+DIAGNOSTIC_STALE_DAYS = 30

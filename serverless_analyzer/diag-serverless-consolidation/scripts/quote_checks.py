@@ -46,16 +46,22 @@ def money(value) -> float | None:
     if not text:
         return None
     negative = text.startswith("(") and text.endswith(")")
-    cleaned = re.sub(r"[^\d.\-]", "", text)
-    if not cleaned or cleaned in {"-", ".", "-."}:
+    if negative:
+        text = text[1:-1].strip()
+    # US-formatted figures only: optional sign and $, comma thousands in groups of three, optional decimals.
+    # Anything else (1e3, 1,2,3, 1.234,50) is unreadable, not a number with the stray characters removed.
+    if not _MONEY_TEXT.fullmatch(text):
         return None
     try:
-        number = float(cleaned)
-    except ValueError:
+        number = float(re.sub(r"[$,%\s]", "", text))
+    except ValueError:  # a sign on both sides of the $
         return None
     if negative and number > 0:
         return -number
     return number
+
+
+_MONEY_TEXT = re.compile(r"-?\s*\$?\s*-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*%?")
 
 
 def ingest_echo(readback: dict):
@@ -901,6 +907,10 @@ def integrity_score(facts: dict) -> dict:
         _share_limit_row("Counter age", coverage, "bulk_restart_gb_day", COUNTER_AGE_MAX_SHARE, "from a restarted bulk counter", blocks_quote=False),
         _billing_window_row(facts.get("billing_window")),
     ]
+    # With no price anywhere, "Line agreement" ($0 = $0) is the only scored check and would pass an empty quote.
+    solutions = list(facts.get("solutions") or [])
+    if not (float(facts.get("headline_monthly") or 0) > 0 or any(float(s.get("serverless_mo") or 0) > 0 for s in solutions)):
+        checks.append(_integrity_row("Quote priced", 0.0, False, "No solution and no headline carries a monthly price, so there is no quote to verify."))
     applicable = [row for row in checks if row.get("passed") is not None]
     scored = [row["score"] for row in applicable if row.get("score") is not None]
     score = None if not scored else round(sum(scored) / len(scored), 3)

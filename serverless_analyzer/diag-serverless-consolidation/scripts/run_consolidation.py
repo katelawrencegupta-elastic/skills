@@ -50,7 +50,7 @@ from run_account_analysis import (  # noqa: E402
 )
 
 
-from constants import QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
+from constants import DIAGNOSTIC_STALE_DAYS, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
 
 
 def _run(cmd: list[str]) -> None:
@@ -158,8 +158,16 @@ def note_limit(acc_or_sz: dict, code: str, detail: str, severity: str = "high") 
     """
     sz = acc_or_sz.get("sizing") if isinstance(acc_or_sz.get("sizing"), dict) else acc_or_sz
     limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
-    if any(isinstance(row, dict) and row.get("code") == code for row in limits):
-        return
+    for row in limits:
+        if isinstance(row, dict) and row.get("code") == code:
+            # One entry per code, because readers key on it. A second cause for the same code (another
+            # organization's failed pull, another region) is kept in the detail instead of being dropped.
+            if detail and detail not in str(row.get("detail") or ""):
+                row["detail"] = f"{row.get('detail')} | {detail}" if row.get("detail") else detail
+            rank = {"low": 0, "medium": 1, "high": 2}
+            if rank.get(severity, 2) > rank.get(str(row.get("severity")), 2):
+                row["severity"] = severity
+            return
     limits.append({"code": code, "detail": detail, "severity": severity})
 
 
@@ -839,6 +847,16 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         sz["diagnostics_status"] = "no diagnostic bundles"
         return None
     captured = datetime.fromtimestamp(max(p.stat().st_mtime for p in zips), timezone.utc)
+    # Bundles from --diags-dir, or any zips already on disk, are never compared with the billing window
+    # unless the VPN branch above already said so. A bundle is a snapshot: months-old ones price an old fleet.
+    age_days = (datetime.now(timezone.utc) - captured).days
+    if age_days > DIAGNOSTIC_STALE_DAYS and not any(p["code"] == "stale_diagnostic_bundles" for p in pending):
+        stage(
+            "stale_diagnostic_bundles",
+            f"the newest diagnostic zip in {out_dir} was written {age_days} days ago (more than {DIAGNOSTIC_STALE_DAYS}), "
+            "so the quote measures the fleet as it was then, against a current billing window. "
+            "A copied or re-downloaded zip carries a newer date than its capture.",
+        )
     try:
         rows = parse_diagnostics(out_dir, captured=captured, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
     except Exception as ex:
