@@ -164,7 +164,7 @@ def trash_same_title(drive, parent_id: str, name: str, keep_id: str | None) -> l
 def dedupe_estimates(drive, root_id: str, *, dry_run: bool = False) -> list[dict]:
     """Keep the newest sheet for each title anywhere under the run folder and trash the rest.
 
-    The title carries run key, solution, retention window, bulk or compression-applied, and
+    The title carries run key, solution, retention window, bulk or k360, and
     region, so two sheets with one title are the same estimate. PDFs are not touched.
     """
     seen: dict[str, list[dict]] = {}

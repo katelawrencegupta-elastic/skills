@@ -24,7 +24,7 @@ import json
 import re
 from pathlib import Path
 
-from diag_inputs import ESTIMATE_MONTHS, index_retention_basis, index_retention_months, whole_months, written_retention_months
+from diag_inputs import ESTIMATE_MONTHS, index_retention_basis, index_retention_months, written_retention_months
 
 from constants import DAYS_PER_MONTH, RETENTION_UNAGED_MAX_SHARE
 from serverless_regions import is_us_region, serverless_supports, us_alternative
@@ -47,8 +47,6 @@ def repeated_names(names) -> list[str]:
             seen.setdefault(_norm(name), []).append(str(name))
     return sorted({group[0] for group in seen.values() if len(group) > 1})
 
-
-_sheet_months = whole_months  # one shared rounding rule, defined in diag_inputs
 
 
 def _measured_days(value) -> float | None:
@@ -681,8 +679,8 @@ def apply_diagnostics(
         limitations.append({"code": "bulk_rate_fallback", "bulk_gb_day": coverage["bulk_fallback_gb_day"], "severity": "medium"})
     if unrated and unrated.get("indices"):
         limitations.append({"code": "unrated_ingest", "indices": unrated["indices"], "store_gb": unrated["store_gb"], "severity": "high"})
-    # The written month is the index average. With no index counted it falls back to the
-    # 30-day default, and retention sets the estimator's retained-data ladder, so say so.
+    # The written month is the index average, else the measured delete age. With neither there is no
+    # month and no default stands in for it. Retention sets the estimator's retained-data ladder, so say so.
     meta_out = out.get("meta") or {}
     retention_missing = bool(
         bulk_sum > 0 and meta_out.get("retention_month_basis") == "unascertained"

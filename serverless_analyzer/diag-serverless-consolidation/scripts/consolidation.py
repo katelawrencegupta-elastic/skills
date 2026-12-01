@@ -1017,7 +1017,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
             "retention_basis": {
                 "policy_bulk_gb_day": (coverage or {}).get("retention_policy_bulk_gb_day"),
                 "bulk_gb_day": (coverage or {}).get("bulk_gb_day"),
-                "detail": "Share of bulk with a configured retention policy. Assumed 30-day store is not measured, and retention does not change the headline.",
+                "detail": "Share of bulk with a configured retention policy. Store with no retention policy has no age and is left out of the written month. The month is the index average, and it is not changed by this share.",
             },
             "fleet": fleet_rows,
         },

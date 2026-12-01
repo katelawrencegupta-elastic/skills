@@ -872,12 +872,13 @@ def integrity_score(facts: dict) -> dict:
 
     The quote passes only when every scored check passes its own bar: 100% of
     the checks, whatever the mean is. One failed check fails the quote. Rate
-    window, Counter age, Rated ingest, Region fidelity, Retention basis, and
+    window, Counter age, Rated ingest, Region fidelity, Retention basis,
     Retention month, and Search regions quoted warn and do not fail the quote: the first two when their
     share is above 25%, Rated ingest when unrated store is above 10%, Region
     fidelity when a sheet was written to a substitute region, Retention basis
-    when more than 10% of bulk sits at the 30-day assumed age, and Retention
-    month when the written month is the default rather than the index average.
+    when more than 10% of local store has no retention age, and Retention
+    month when no month could be ascertained. A quote with no price at all
+    fails "Quote priced" instead of passing on Line agreement alone.
     Each names a weakness in the inputs or in where a sheet was written, not a
     dollar that was read back wrong.
     The score is the mean and is reported beside that verdict. It

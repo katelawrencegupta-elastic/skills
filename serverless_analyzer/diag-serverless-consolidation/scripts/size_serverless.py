@@ -61,7 +61,7 @@ from plan_sizing import (
 
 # size_serverless.py is the CLI the sizing family is driven through, and the tests reach the
 # steps by importing them from here. These re-exports are deliberate.
-from sizing_shared import COMPRESSION_FOLDER_NAME, FOLDER_MIME, GSHEET_MIME
+from sizing_shared import COMPRESSION_FOLDER_NAME, FOLDER_MIME, GSHEET_MIME  # noqa: F401 - re-exported: the suites import it from here
 from sheets_io import (
     _execute, assert_not_template, cell_input_mode, copy_template, find_in_folder,
     map_in_order, partition_cells, require_customer_parent,
