@@ -405,6 +405,8 @@ def _estimator_flags(args) -> list[str]:
         flags.append("--allow-nearest-region")
     if getattr(args, "search_notebook", False):
         flags.append("--search-notebook")
+    if getattr(args, "support", None):
+        flags += ["--support", str(args.support)]
     return flags
 
 
@@ -967,6 +969,9 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     if getattr(args, "search_notebook", False):
         # The projects and deployment-plan steps reuse `extra`, so the flag has to ride on it.
         extra.append("--search-notebook")
+    if getattr(args, "support", None):
+        # Every size_serverless step reuses `extra`, so the tier is written to each estimator copy.
+        extra += ["--support", str(args.support)]
     if py.is_file():
         cmd = [str(py), str(HERE / "size_serverless.py"), "--account-json", str(diag_path), *extra]
         if args.xlsx:

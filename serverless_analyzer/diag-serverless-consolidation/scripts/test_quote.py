@@ -1135,3 +1135,41 @@ class ProjectPricingTableTests(unittest.TestCase):
         acc = self.acc()
         acc["consolidation"]["one_to_one_estimates"] = []
         self.assertIsNone(_project_pricing_table(acc))
+
+
+class SupportUpliftCoverTests(unittest.TestCase):
+    """The cover says when the support uplift is most of why a deployment costs more on serverless."""
+
+    ROWS = [
+        {"name": "analytic-prod", "status": "priced", "ech_peak_mo": 43403, "project_mo": 52341, "ml_mo": 0, "serverless_mo": 52341},
+        {"name": "oncoemr-prod", "status": "priced", "ech_peak_mo": 21251, "project_mo": 24297, "ml_mo": 0, "serverless_mo": 24297},
+        {"name": "inbox-prod", "status": "priced", "ech_peak_mo": 8322, "project_mo": 2075, "ml_mo": 0, "serverless_mo": 2075},
+        {"name": "gone", "status": "decommissioned", "ech_peak_mo": 100, "project_mo": None},
+    ]
+
+    def test_enterprise_names_the_two_deployments_the_uplift_explains(self):
+        from render_pdf import support_uplift_drivers
+        found = support_uplift_drivers(self.ROWS, "Premium")
+        self.assertEqual(found["tier"], "Enterprise")
+        self.assertEqual([d["name"] for d in found["drivers"]], ["analytic-prod", "oncoemr-prod"])
+        self.assertAlmostEqual(found["drivers"][0]["uplift_mo"], 52341 * 0.15 / 1.15, places=2)
+
+    def test_platinum_is_flagged_at_ten_percent(self):
+        from render_pdf import support_uplift_drivers
+        found = support_uplift_drivers(self.ROWS, "Platinum")
+        self.assertEqual(found["pct"], 0.10)
+        # 10% of the two prices (4,758 and 2,209) is still over half of each gap (8,938 and 3,046).
+        self.assertEqual([d["name"] for d in found["drivers"]], ["analytic-prod", "oncoemr-prod"])
+        self.assertIsNone(support_uplift_drivers([dict(self.ROWS[0], ech_peak_mo=30000)], "Platinum"))  # gap 22k, uplift 4.8k
+
+    def test_no_flag_for_standard_or_when_serverless_is_cheaper(self):
+        from render_pdf import support_uplift_drivers
+        self.assertIsNone(support_uplift_drivers(self.ROWS, "Standard"))
+        self.assertIsNone(support_uplift_drivers(self.ROWS[2:3], "Premium"))
+
+    def test_the_cover_carries_the_callout_only_when_it_applies(self):
+        from render_pdf import _support_uplift_cover
+        acc = {"sizing": {"support_tier": "Platinum"}}
+        c = {"cost_by_deployment": {"rows": self.ROWS}}
+        self.assertIn("Platinum support adds 10%", _support_uplift_cover(acc, c))
+        self.assertEqual(_support_uplift_cover({"sizing": {"support_tier": "Standard"}}, c), "")

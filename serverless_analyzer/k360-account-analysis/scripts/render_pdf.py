@@ -2188,6 +2188,71 @@ def _stays_on_ech_cover(c: dict) -> str:
     return callout(title, body + carry, "warning")
 
 
+# The estimator's support uplift by tier, and the tier names the sizing uses for each. The sizing
+# defaults to Premium (the estimator's Enterprise), so the tier is an assumption unless --support set it.
+_SUPPORT_UPLIFT = {"standard": 0.0, "gold": 0.05, "platinum": 0.10, "enterprise": 0.15}
+_SUPPORT_ALIAS = {"limited": "standard", "base": "gold", "enhanced": "platinum", "premium": "enterprise"}
+# A deployment is named when the uplift is at least this share of the amount serverless costs above ECH.
+_SUPPORT_DRIVER_SHARE = 0.5
+
+
+def support_uplift_drivers(rows: list[dict], tier: str | None) -> dict | None:
+    """Priced deployments where serverless costs more than ECH and the support uplift is most of the gap.
+
+    The uplift is a percentage on the whole estimator price, so a project's uplift is its price times
+    pct / (1 + pct). The ECH figure is the K360 billed cost, which has no support line added. None when
+    the tier carries no uplift or no deployment costs more on serverless.
+    """
+    key = str(tier or "Premium").strip().lower()
+    key = _SUPPORT_ALIAS.get(key, key)
+    pct = _SUPPORT_UPLIFT.get(key)
+    if not pct:
+        return None
+    drivers = []
+    for r in rows or []:
+        if not isinstance(r, dict) or r.get("status") != "priced":
+            continue
+        ech, project = r.get("ech_peak_mo"), r.get("project_mo")
+        if ech is None or project is None:
+            continue
+        gap = float(r.get("serverless_mo") if r.get("serverless_mo") is not None else project) - float(ech)
+        uplift = float(project) * pct / (1 + pct)
+        if gap > 0 and uplift >= _SUPPORT_DRIVER_SHARE * gap:
+            drivers.append({
+                "name": r.get("name"), "ech_mo": float(ech), "serverless_mo": float(project) + float(r.get("ml_mo") or 0),
+                "gap_mo": gap, "uplift_mo": uplift, "gap_without_support_mo": gap - uplift,
+            })
+    if not drivers:
+        return None
+    drivers.sort(key=lambda d: -d["gap_mo"])
+    return {"tier": key.title(), "pct": pct, "drivers": drivers,
+            "gap_mo": sum(d["gap_mo"] for d in drivers), "uplift_mo": sum(d["uplift_mo"] for d in drivers)}
+
+
+def _support_uplift_cover(acc: dict, c: dict) -> str:
+    """Cover callout: why a deployment costs more on serverless when the support uplift explains most of it.
+
+    Fires for any tier that carries an uplift (Platinum 10%, Enterprise 15%, Gold 5%), so a Platinum
+    account in the same position is flagged the same way, with its own percentage.
+    """
+    found = support_uplift_drivers(((c or {}).get("cost_by_deployment") or {}).get("rows") or [], (acc.get("sizing") or {}).get("support_tier"))
+    if not found:
+        return ""
+    d, pct = found["drivers"], int(round(found["pct"] * 100))
+    named = "; ".join(
+        f"{esc(x['name'])}: {usd(x['serverless_mo'])} serverless vs {usd(x['ech_mo'])} ECH, {usd(x['gap_mo'])}/mo above, "
+        f"of which {usd(x['uplift_mo'])} is support ({'still ' + usd(x['gap_without_support_mo']) + ' above' if x['gap_without_support_mo'] > 0 else 'ECH is ' + usd(-x['gap_without_support_mo']) + ' higher without it'})"
+        for x in d[:4]
+    ) + ("" if len(d) <= 4 else f"; {len(d) - 4} more")
+    body = (
+        f"{len(d)} {'deployments cost' if len(d) != 1 else 'deployment costs'} more on serverless mainly because the estimator adds "
+        f"{esc(found['tier'])} support at {pct}% on top of the whole serverless price, and the ECH figure is the K360 billed cost with no support line added. "
+        f"Support is {usd(found['uplift_mo'])}/mo of the {usd(found['gap_mo'])}/mo these deployments cost above ECH. {named}. "
+        f"The tier is the sizing's assumption (Premium unless set with --support), not read from the account: confirm it, and confirm whether the ECH rate already includes support, before presenting the increase as a platform cost difference."
+    )
+    return callout(f"Why serverless costs more here: {found['tier']} support adds {pct}%", body, "warning")
+
+
 def _confidence_cover(integrity: dict) -> str:
     """The confidence band on page 1, with the reason it is not High.
 
@@ -4389,6 +4454,7 @@ def render_consolidation_html(acc: dict) -> str:
     if cover_stats:
         B.append(f"<div class='stats' style='grid-template-columns:repeat({len(cover_stats)},1fr)'>{''.join(cover_stats)}</div>")
     B.append(_confidence_cover(integrity))
+    B.append(_support_uplift_cover(acc, c))
     rate_label = ""
     if cover_rate is not None and cr.get("implied_usd_per_ecu") is not None:
         rate_label = caption(f"Contract rate ${cr.get('implied_usd_per_ecu')} per ECU")
