@@ -2244,11 +2244,16 @@ def _support_uplift_cover(acc: dict, c: dict) -> str:
         f"of which {usd(x['uplift_mo'])} is support ({'still ' + usd(x['gap_without_support_mo']) + ' above' if x['gap_without_support_mo'] > 0 else 'ECH is ' + usd(-x['gap_without_support_mo']) + ' higher without it'})"
         for x in d[:4]
     ) + ("" if len(d) <= 4 else f"; {len(d) - 4} more")
+    tier_note = (
+        f"The tier was set with --support {esc(found['tier'])}; it is not read from the account."
+        if (acc.get("sizing") or {}).get("support_tier_set")
+        else f"The tier is the sizing's default (Premium, priced as Enterprise), not read from the account; pass --support to change it."
+    )
     body = (
         f"{len(d)} {'deployments cost' if len(d) != 1 else 'deployment costs'} more on serverless mainly because the estimator adds "
         f"{esc(found['tier'])} support at {pct}% on top of the whole serverless price, and the ECH figure is the K360 billed cost with no support line added. "
         f"Support is {usd(found['uplift_mo'])}/mo of the {usd(found['gap_mo'])}/mo these deployments cost above ECH. {named}. "
-        f"The tier is the sizing's assumption (Premium unless set with --support), not read from the account: confirm it, and confirm whether the ECH rate already includes support, before presenting the increase as a platform cost difference."
+        f"{tier_note} Confirm it, and confirm whether the ECH rate already includes support, before presenting the increase as a platform cost difference."
     )
     return callout(f"Why serverless costs more here: {found['tier']} support adds {pct}%", body, "warning")
 

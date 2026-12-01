@@ -1173,3 +1173,12 @@ class SupportUpliftCoverTests(unittest.TestCase):
         c = {"cost_by_deployment": {"rows": self.ROWS}}
         self.assertIn("Platinum support adds 10%", _support_uplift_cover(acc, c))
         self.assertEqual(_support_uplift_cover({"sizing": {"support_tier": "Standard"}}, c), "")
+
+    def test_the_tier_note_says_whether_the_tier_was_set(self):
+        from render_pdf import _support_uplift_cover
+        c = {"cost_by_deployment": {"rows": self.ROWS}}
+        chosen = _support_uplift_cover({"sizing": {"support_tier": "Platinum", "support_tier_set": True}}, c)
+        self.assertIn("The tier was set with --support Platinum", chosen)
+        self.assertNotIn("Premium", chosen)
+        default = _support_uplift_cover({"sizing": {"support_tier": "Premium"}}, c)
+        self.assertIn("sizing's default (Premium, priced as Enterprise)", default)
