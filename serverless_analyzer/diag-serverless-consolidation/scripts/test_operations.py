@@ -584,7 +584,7 @@ class PhaseGuardTests(unittest.TestCase):
         block = cons["serverless"]["by_solution"]["observability"]
         self.assertEqual(block["total_mo"], 250.0)
         self.assertIn("quotable", str(block.get("pricing") or ""))
-        self.assertEqual(cons["savings"]["serverless_mo"], 250.0)
+        self.assertEqual(cons["pricing_model"]["floor"]["serverless_mo"], 250.0)
         names = {row["check"]: row for row in cons["integrity"]["checks"]}
         self.assertTrue(names["Region fidelity"]["passed"])
         self.assertTrue(names["Region fidelity"]["warning"])

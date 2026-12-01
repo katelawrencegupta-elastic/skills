@@ -546,6 +546,7 @@ def consolidation_brief(acc: dict) -> dict:
         "date": m.get("date"),
         "ingest_source": cons.get("source") or sz.get("ingest_source") or "k360",
         "savings": {k: (cons.get("savings") or {}).get(k) for k in ("ech_basis", "ech_list_mo", "serverless_mo", "list_mo", "list_yr", "list_pct") if (cons.get("savings") or {}).get(k) is not None},
+        "pricing_model": cons.get("pricing_model"),
         "quotes": ((cons.get("reconciliation") or {}).get("quotes")) or [],
         "fleet": ((cons.get("sensitivity") or {}).get("fleet")) or [],
         "contract_rate": cons.get("contract_rate"),

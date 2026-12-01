@@ -232,6 +232,8 @@ def assemble_plan_bars(specs: list[dict], fills: list[dict]) -> dict:
         priced = []
         gap = False
         bar_error = None
+        annual = {"annual_year1": 0.0, "annual_steady_state": 0.0}
+        annual_complete = True
         for group in spec.get("groups") or []:
             names = group.get("names") or []
             if group.get("error"):
@@ -258,6 +260,7 @@ def assemble_plan_bars(specs: list[dict], fills: list[dict]) -> dict:
                     continue
                 money = float(group.get("monthly") or 0)
                 monthly += money
+                annual_complete = annual_complete and money == 0
                 priced.append({
                     "names": names,
                     "monthly": round(money, 2),
@@ -290,13 +293,24 @@ def assemble_plan_bars(specs: list[dict], fills: list[dict]) -> dict:
                 })
                 continue
             monthly += float(fill["monthly"])
+            for key in annual:
+                if fill.get(key) is None:
+                    annual_complete = False
+                else:
+                    annual[key] += float(fill[key])
             priced.append({
                 "names": names,
                 "monthly": round(float(fill["monthly"]), 2),
                 "bulk_gb_day": group.get("bulk_gb_day"),
                 "months_written": group.get("months_written"),
                 "url": fill.get("url"),
+                **({"monthly_unrounded": fill["monthly_unrounded"]} if fill.get("monthly_unrounded") is not None else {}),
+                **{key: fill[key] for key in annual if fill.get(key) is not None},
             })
+        # One priced entry per group, in order. Say which solution and region each one is.
+        for entry, built in zip(priced, spec.get("groups") or []):
+            entry.setdefault("solution", built.get("solution"))
+            entry.setdefault("region", built.get("region"))
         row = {
             "cut_pct": spec["cut_pct"],
             "label": spec["label"],
@@ -312,6 +326,10 @@ def assemble_plan_bars(specs: list[dict], fills: list[dict]) -> dict:
             row["monthly"] = round(monthly, 2)
             if gap:
                 row["gap"] = True
+            elif annual_complete:
+                # The sheets' own annual cells, summed. A bar with any group missing one has none.
+                row["annual_year1"] = round(annual["annual_year1"], 2)
+                row["annual_steady_state"] = round(annual["annual_steady_state"], 2)
         bars.append(row)
     return {"bars": bars}
 
@@ -525,6 +543,13 @@ def plan_sheet_jobs(rows: list[dict], *, run_key: str, name_suffix: str, force_m
                 "forced": force_months is not None,
                 "basis": basis,
             })
+        if len(groups) == len(plan["groups"]):
+            # Every group says which solution and region it prices, so a bar can be read per solution and
+            # checked against what the headline quoted. One group is appended per project, in order.
+            for built, members in zip(groups, plan["groups"]):
+                first = members[0] if members else {}
+                built.setdefault("solution", str(first.get("solution") or "observability"))
+                built.setdefault("region", str(first.get("region") or ""))
         shared[plan["projects"]] = groups
         specs.append({
             "cut_pct": pct,
@@ -534,6 +559,19 @@ def plan_sheet_jobs(rows: list[dict], *, run_key: str, name_suffix: str, force_m
             "groups": groups,
         })
     return specs, jobs, None, floor
+
+
+def _annuals(readback: dict | None) -> dict:
+    """The sheet's own first-year and steady-state annual cells. A cell that is not a number is left out."""
+    out = {}
+    for key in ("annual_year1", "annual_steady_state"):
+        value = sheet_money((readback or {}).get(key))
+        if value is not None:
+            out[key] = round(value, 2)
+    # Search has no separate steady-state cell: its steady annual is its first-year figure.
+    if "annual_year1" in out and "annual_steady_state" not in out and (readback or {}).get("profile"):
+        out["annual_steady_state"] = out["annual_year1"]
+    return out
 
 
 def fill_plan_sheet(job: dict, creds) -> dict:
@@ -560,7 +598,7 @@ def fill_plan_sheet(job: dict, creds) -> dict:
         price = sheet_money((result.get("readback") or {}).get("monthly_steady_state"))
         if price is None:
             return {"error": f"Search deployment-count plan was not priced: {job['title']} has no G110 read-back."}
-        return {"monthly": round(price, 2), "url": published.get("url")}
+        return {"monthly": round(price, 2), "monthly_unrounded": price, "url": published.get("url"), **_annuals(result.get("readback"))}
     try:
         copied, _reused, _layout = copy_verified(
             drive, sheets, job["template_id"], job["title"], job["parent_id"], reuse=job["reuse"],
@@ -586,7 +624,7 @@ def fill_plan_sheet(job: dict, creds) -> dict:
             price = sheet_money(rb.get("monthly_steady_state"))
             if price is None:
                 return {"error": f"Security deployment-count plan was not priced: {job['title']} has no E74 read-back."}
-            return {"monthly": round(price, 2), "url": copied.get("url")}
+            return {"monthly": round(price, 2), "monthly_unrounded": price, "url": copied.get("url"), **_annuals(rb)}
         cells = observability_fill(
             account, job["support"], reg, int(job["months_written"]), float(job["bulk"]),
             job.get("mix"), bool(job.get("forced")), basis,
@@ -602,7 +640,7 @@ def fill_plan_sheet(job: dict, creds) -> dict:
         price = sheet_money(rb.get("monthly_steady_state"))
         if price is None:
             return {"error": f"Observability deployment-count plan was not priced: {job['title']} has no D38 read-back."}
-        return {"monthly": round(price, 2), "url": copied.get("url")}
+        return {"monthly": round(price, 2), "monthly_unrounded": price, "url": copied.get("url"), **_annuals(rb)}
     except TemplateMismatch:
         raise
     except Exception as ex:  # noqa: BLE001

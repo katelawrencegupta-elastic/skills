@@ -72,7 +72,10 @@ def _quote_account(*, g28: float, e73, observability_monthly: float = 100) -> di
             },
             "deployment_plan": {
                 "bars": [
-                    {"label": "0%", "monthly": 40, "projects": 4},
+                    {"label": "0%", "monthly": 40, "projects": 4, "groups": [
+                        {"names": ["o11y"], "solution": "observability", "region": "", "monthly": 25, "annual_year1": 300, "annual_steady_state": 300, "bulk_gb_day": 10},
+                        {"names": ["sec"], "solution": "security", "region": "", "monthly": 15, "annual_year1": 180, "annual_steady_state": 180, "bulk_gb_day": 4},
+                    ]},
                     {"label": "100%", "monthly": None, "projects": 1, "reused_headline": True},
                 ],
             },

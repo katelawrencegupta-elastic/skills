@@ -702,6 +702,9 @@ def _deployment_bars(sz: dict, by_solution: dict, notes: list[str]) -> list:
             "monthly": monthly,
             "projects": row.get("projects"),
             "from_projects": row.get("from_projects"),
+            **{k: row[k] for k in ("annual_year1", "annual_steady_state") if row.get(k) is not None and not row.get("reused_headline")},
+            # A bar that priced only some of its projects says so. The bar's monthly is then a partial sum.
+            **{k: row[k] for k in ("gap", "unpriced_reason") if row.get(k)},
         })
     return bars
 

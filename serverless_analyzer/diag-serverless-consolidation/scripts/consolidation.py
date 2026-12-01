@@ -38,6 +38,7 @@ from consolidation_regional import (
     _replicate_by_region, _sync_plan_to_quote, recent_ech_months, recent_ech_months_priced,
 )
 from consolidation_eis import _apply_search_eis, _search_eis, ml_node_ecu
+from consolidation_headline import apply_one_to_one, ceiling_basis, headline_facts
 from serverless_regions import SERVERLESS_REGIONS_READ, SERVERLESS_REGIONS_URL, region_table_age_days, region_table_is_stale
 
 # consolidation.py is also the façade the runner, the renderers and the tests import from.
@@ -804,6 +805,31 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
             "delta_mo": round(today - after, 2),
             "delta_pct": round(100 * (today - after) / today, 1) if today else None,
         }
+    # One project per ECH deployment is the quoted figure and the floor stays as the consolidation option.
+    # Decided here, before the integrity checks, so they see the number that is printed. A ceiling that is
+    # missing a project's price is not the one-project-per-deployment price: the floor stays the headline.
+    floor_lines = _quote_lines(by_solution, sz)
+    plan_bars = [bar for bar in ((sz.get("deployment_plan") or {}).get("bars") or []) if isinstance(bar, dict)]
+    basis = ceiling_basis(sz, by_solution, floor_lines, estimator_total_mo)
+    pricing_model = apply_one_to_one(
+        savings, region_support, basis, ml_eis_mo, floor_lines,
+        floor_projects=plan_bars[-1].get("projects") if plan_bars else None,
+    )
+    if pricing_model["model"] == "1to1":
+        floor_opt = pricing_model["floor"]
+        notes.append(
+            f"Priced as one serverless project per ECH deployment, {pricing_model.get('projects')} projects, ${float(savings['serverless_mo']):,.0f}/mo. "
+            + (f"Consolidating to {floor_opt['projects']} projects is the option priced at ${float(floor_opt['serverless_mo']):,.0f}/mo, on its own page." if floor_opt.get("projects") is not None and floor_opt.get("serverless_mo") is not None else "")
+        )
+    elif basis.get("kind") in {"gap", "unpriced"}:
+        notes.append(f"Priced as the consolidated floor, not one project per deployment: {basis['reason']}.")
+        limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
+        if not any(row.get("code") == "one_to_one_unpriced" for row in limits):
+            limits.append({
+                "code": "one_to_one_unpriced",
+                "detail": f"The one-project-per-deployment price could not be assembled, so the quote is the consolidated floor: {basis['reason']}.",
+                "severity": "medium",
+            })
 
     # ---- per-deployment standalone pricing + fragmentation
     sol_deps = (acc.get("solutions") or {}).get("by_deployment") or []
@@ -910,9 +936,17 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
     # rule 4, one sheet per solution per region), so nothing prices that month any more.
     # The size-weighted age stays on `retention_months_measured` as a record.
 
-    quotes = _quote_lines(by_solution, sz)
+    quotes = floor_lines
     recon = {"kind": "readbacks", "quotes": quotes, "total_mo": round(estimator_total_mo, 2), "quotable": "estimator read-backs"} if quotes else None
-    integrity = _integrity(acc, sz, by_solution, quotes, estimator_total_mo, scope, priced_months)
+    one_to_one = pricing_model["model"] == "1to1"
+    integrity = _integrity(
+        acc, sz, by_solution,
+        pricing_model["lines"] if one_to_one else quotes,
+        basis["monthly"] if one_to_one else estimator_total_mo,
+        scope, priced_months,
+        floor_monthly=estimator_total_mo,
+        headline_basis=headline_facts(basis, sz, by_solution, savings.get("serverless_mo"), ml_eis_mo),
+    )
     for row in integrity.get("checks") or []:
         if row.get("warning") and row.get("detail"):
             notes.append(f"Warning: {row['detail']}")
@@ -928,9 +962,8 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
     sec = by_solution.get("security") or {}
     if sec.get("stored_gb") and "quotable" not in str(sec.get("pricing") or ""):
         caveats.append("Security has stored GB and no sheet read-back, so it is omitted from the serverless total.")
-    _align_primary_cost_rec(acc, savings, by_solution)
-
-    return {
+    result = {
+        "pricing_model": pricing_model,
         "triggered": bool(sz.get("triggered")),
         "source": sz.get("ingest_source") or "k360",
         "basis": {
@@ -994,6 +1027,8 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "caveats": caveats,
         "notes": notes,
     }
+    _align_primary_cost_rec(acc, result["savings"], by_solution, option=pricing_model)
+    return result
 
 
 def attach(acc_path: Path, infra_path: Path | None) -> dict:

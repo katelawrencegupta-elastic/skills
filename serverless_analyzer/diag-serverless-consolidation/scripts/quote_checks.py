@@ -459,6 +459,40 @@ def _plan_row(plan: list[dict] | None) -> dict:
     )
 
 
+def _headline_basis_row(block: dict | None) -> dict:
+    """The printed one-project-per-deployment total is the ceiling's projects, all of them, and what the headline quoted.
+
+    n/a when the headline is the consolidated floor, which the sheet checks already cover. Otherwise three
+    things must hold: the printed total equals the ceiling's projects summed again from the plan groups plus the
+    ML line, to the cent; no project at the ceiling that has bulk to price lacks a price; and the ceiling prices the
+    same solutions and regions the headline quoted, no more and no fewer.
+    """
+    block = block or {}
+    if not block.get("applies"):
+        why = block.get("reason")
+        return _integrity_row(
+            "Headline basis", None, None,
+            "The headline is the consolidated floor" + (f": {why}." if why else "."),
+        )
+    problems: list[str] = []
+    printed, expected = block.get("printed_mo"), block.get("expected_mo")
+    if printed is None or expected is None or abs(float(printed) - float(expected)) >= 0.005:
+        shown = "no figure" if printed is None else f"${float(printed):,.2f}"
+        problems.append(f"the printed total is {shown} and the ceiling's projects plus the ML line sum to " + ("no figure" if expected is None else f"${float(expected):,.2f}"))
+    if block.get("unpriced"):
+        problems.append(f"{len(block['unpriced'])} project(s) at the ceiling have no price ({', '.join(block['unpriced'][:4])})")
+    if block.get("missing"):
+        problems.append("the headline quoted " + ", ".join(block["missing"][:4]) + " and the ceiling does not price it")
+    if block.get("extra"):
+        problems.append("the ceiling prices " + ", ".join(block["extra"][:4]) + " and the headline did not quote it")
+    if not problems:
+        return _integrity_row(
+            "Headline basis", 1.0, True,
+            f"The printed total ${float(printed):,.2f} is the {block.get('projects')} projects at the ceiling plus the ML line, and they price what the headline quoted.",
+        )
+    return _integrity_row("Headline basis", round(max(0.0, 1.0 - len(problems) / 3), 3), False, "; ".join(problems) + ".")
+
+
 def _direct_row(solutions: list[dict]) -> dict:
     applicable = [row for row in solutions if row.get("has_workload")]
     if not applicable:
@@ -522,7 +556,10 @@ def _year_row(lines: list[dict]) -> dict:
         gap = abs(steady - expected)
         base = abs(steady) or abs(expected) or 1.0
         line_score = 1.0 - min(gap / base, 1.0)
-        line_bad = gap >= 0.005
+        # Each sheet's annual cell is rounded to the cent on its own, so a line made of several sheets (the
+        # ceiling's, one per project) may differ from 12 x its monthly by a cent per sheet. One sheet keeps 0.005.
+        sheets = max(1, int(row.get("projects") or 1))
+        line_bad = gap >= 0.005 * sheets
         bits.append(
             f"Steady annual is ${steady:,.2f}. 12 × the unrounded monthly is ${expected:,.2f}, gap ${gap:,.2f}."
         )
@@ -859,6 +896,7 @@ def integrity_score(facts: dict) -> dict:
         _search_regions_row(facts.get("search_regions")),
         _quote_present_row(list(facts.get("solutions") or [])),
         _plan_consistency_row(facts.get("plan_consistency")),
+        _headline_basis_row(facts.get("headline_basis")),
         _share_limit_row("Rate window", coverage, "bulk_short_window_gb_day", RATE_WINDOW_MAX_SHARE, "rated over a short window", blocks_quote=False),
         _share_limit_row("Counter age", coverage, "bulk_restart_gb_day", COUNTER_AGE_MAX_SHARE, "from a restarted bulk counter", blocks_quote=False),
         _billing_window_row(facts.get("billing_window")),

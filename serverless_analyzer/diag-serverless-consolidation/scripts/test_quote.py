@@ -493,7 +493,6 @@ class ConsolidationLayoutTests(unittest.TestCase):
         self.assertNotIn("complete-month", header)
         self.assertIn("Each is 30 days of complete billing.", html)
         self.assertIn("30-day lookback", html)
-        self.assertIn("ECH billing pace applied to the estimate (illustrative)", html)
         self.assertIn("Last 30 days of billed usage", html)
         self.assertIn("ECH, last 30 billed days", html)
         self.assertIn("Serverless, last 30 billed days", html)

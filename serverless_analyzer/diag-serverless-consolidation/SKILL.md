@@ -5,8 +5,10 @@ description: >-
   Prices Observability and Security from Elasticsearch diagnostic bundles
   (measured bulk GB/day, retention the store-weighted average across indexes rounded up to a whole month)
   through the matching estimator read-back, and Search from local store and the service proxy request logs on the Search estimator sheet (the es3 notebook library behind `--search-notebook`).
-  Produces one consolidation PDF at that month, with recent ECH spend on page 1,
-  a deployment-count plan, per-cluster costs, a raw bulk ingest page, and an appendix.
+  Produces one consolidation PDF at that month, priced as one serverless project per ECH deployment (1:1) with
+  the floor kept as a consolidation option: the estimated reduction, annual cost and confidence
+  on page 1, the quote warnings on page 2, the sizing inputs, the cost at one project per deployment
+  and at the floor (each with a per-deployment or per-project table and a map), a raw bulk ingest page, and an appendix.
   Triggers: diag consolidation, diagnostic bundles, serverless consolidation report,
   price serverless from diags, per-cluster serverless, ingest gap.
 ---
@@ -41,7 +43,7 @@ The command prints `brief <path>`. That file is `<run_key>_consolidation_brief.j
 
 Quote only when `ingest_source` is `diagnostics`.
 
-Read from the brief: `savings`, `quotes`, `fleet`, `contract_rate`, `ech_scope`, `ml_eis_carryover`, `region_support`, `ech_recent_months`, `ech_recent_months_priced`, `estimate_months`, `draft`, `notes`, `limits`, `region_matches`, `per_cluster_plan`, `diagnostics_coverage`, `excluded_deployments`, `method`, `deployment_plan`, `metered_rates`, `estimators`, `links`, `integrity`, `search_power`.
+Read from the brief: `savings`, `pricing_model`, `quotes`, `fleet`, `contract_rate`, `ech_scope`, `ml_eis_carryover`, `region_support`, `ech_recent_months`, `ech_recent_months_priced`, `estimate_months`, `draft`, `notes`, `limits`, `region_matches`, `per_cluster_plan`, `diagnostics_coverage`, `excluded_deployments`, `method`, `deployment_plan`, `metered_rates`, `estimators`, `links`, `integrity`, `search_power`.
 
 When the scope is unavailable, page 1 compares `ech_recent_months_priced` (`comparison`, `comparison_basis`, `stable`), not the whole-org `ech_recent_months`. `draft` true means the run is not verified.
 
@@ -54,6 +56,8 @@ When the scope is unavailable, page 1 compares `ech_recent_months_priced` (`comp
 ## Gates
 
 Confirm these from the brief. Do not open the sheet.
+
+- `savings.serverless_mo` is one serverless project per ECH deployment (`pricing_model.model` `1to1`), plus the ML capacity carried over, and the Headline basis check reads it. The consolidated floor is `pricing_model.floor`, and the brief's `quotes` are the floor's lines. When a project at the ceiling that has bulk has no price, the headline is the floor, `pricing_model.model` is `floor`, `pricing_model.reason` says which projects, and `limits` carries `one_to_one_unpriced`. Say which one the number is.
 
 - Observability is quoted only when `estimators.observability.echo_gate.accepted` is true. The monthly is D38.
 - Security is quoted only when E73 is 0 and `readback.other_addons_monthly` is 0. The monthly is E74. `readback.cps_addon_monthly` is the figure every Security gate reads, and it is not always the cell E73: it is E73 plus any other add-on line found inside E74 (`other_addons_monthly`), and it is null when E61, E62 or E69 was blank so the add-on lines could not be checked. Whenever the gate figure differs from the cell, the sheet's own E73 is kept as `readback.cps_addon_e73`, and `readback.addon_note` says why.

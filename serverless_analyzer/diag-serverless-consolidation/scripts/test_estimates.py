@@ -116,15 +116,15 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(quoted["serverless"]["eff_retain_usd_per_gb_mo"])
         self.assertIn("quotable", security["pricing"])
         self.assertEqual(quoted["search_power"]["profiles"][0]["Total $/month"], 999)
-        self.assertEqual(quoted["savings"]["serverless_mo"], 180)
+        self.assertEqual(quoted["pricing_model"]["floor"]["serverless_mo"], 180)
         integrity = quoted["integrity"]
         sheet = next(row for row in integrity["checks"] if row["check"] == "Sheet echo")
         self.assertEqual(sheet["score"], 0.833)
         self.assertTrue(sheet["passed"])
-        self.assertEqual(integrity["score"], 0.967)
+        self.assertEqual(integrity["score"], 0.972)     # five checks at 1.0 and Sheet echo at 0.833, over six
         self.assertTrue(integrity["passed"])
         page = search_power_section({"consolidation": quoted})
-        self.assertIn("Quote integrity 0.967", page)
+        self.assertIn("Quote integrity 0.972", page)
         self.assertIn(">Pass<", page)
         bare = _quote_account(g28=10, e73=0)
         _stamp_reconciled_billing(bare)
@@ -132,7 +132,7 @@ class GateTests(unittest.TestCase):
         bare["storage"]["data_stored_gb"] = 100
         unpriced = build_consolidation(bare, None)
         self.assertIsNone(unpriced["search_power"])
-        self.assertEqual(unpriced["savings"]["serverless_mo"], 180)
+        self.assertEqual(unpriced["pricing_model"]["floor"]["serverless_mo"], 180)
         self.assertEqual([row["monthly"] for row in quoted["deployment_plan"]], [40, 100])
         skipped = _quote_account(g28=10, e73=0)
         _stamp_reconciled_billing(skipped)

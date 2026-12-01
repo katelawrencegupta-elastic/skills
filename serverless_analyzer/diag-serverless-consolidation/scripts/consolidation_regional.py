@@ -549,7 +549,7 @@ def _priced_search_names(acc: dict, by_solution: dict, scope: dict | None) -> se
     return eligible
 
 
-def _align_primary_cost_rec(acc: dict, savings: dict, by_solution: dict) -> None:
+def _align_primary_cost_rec(acc: dict, savings: dict, by_solution: dict, option: dict | None = None) -> None:
     """Point the move-to-serverless recommendation at the list comparison, not the org-report ballpark."""
     recs = ((acc.get("analysis") or {}).get("cost") or [])
     if not recs or savings.get("list_mo") is None:
@@ -564,12 +564,20 @@ def _align_primary_cost_rec(acc: dict, savings: dict, by_solution: dict) -> None
             parts.append(f"{sol.title()} ${float(blk['total_mo']):,.0f}/mo")
     if not parts:
         return
-    rec["evidence"] = (
-        f"ECH billed cost in K360 is ${savings['ech_list_mo']:,.0f}/mo. "
-        "Serverless is "
-        + " + ".join(parts)
-        + f" = ${savings['serverless_mo']:,.0f}/mo."
-    )
+    if option and option.get("model") == "1to1":
+        floor = option.get("floor") or {}
+        rec["evidence"] = (
+            f"ECH billed cost in K360 is ${savings['ech_list_mo']:,.0f}/mo. "
+            f"Serverless, one project per ECH deployment ({option.get('projects')} projects), is ${savings['serverless_mo']:,.0f}/mo."
+            + (f" Consolidating to {floor.get('projects')} projects, " + " + ".join(parts) + f" = ${float(floor['serverless_mo']):,.0f}/mo, is the option." if floor.get("serverless_mo") is not None else "")
+        )
+    else:
+        rec["evidence"] = (
+            f"ECH billed cost in K360 is ${savings['ech_list_mo']:,.0f}/mo. "
+            "Serverless is "
+            + " + ".join(parts)
+            + f" = ${savings['serverless_mo']:,.0f}/mo."
+        )
     eis_mo = (by_solution.get("search") or {}).get("eis_mo")
     if eis_mo:
         rec["evidence"] += f" That Search total includes EIS at ${float(eis_mo):,.2f}/mo from billed inference ECU and tokens; ML capacity carried over from ECH ML nodes is a separate line."
@@ -712,19 +720,34 @@ def _sync_plan_to_quote(acc: dict, by_solution: dict) -> None:
                 gap = True
                 continue
             names = [name for name in (group.get("names") or []) if name]
-            sols = {str((by_name.get(name) or {}).get("solution") or "search") for name in names}
+            sols = {str((by_name.get(name) or {}).get("solution")) for name in names if (by_name.get(name) or {}).get("solution")}
             regions = {region_by_name.get(name) for name in names if region_by_name.get(name)}
+            # A plan group says which solution and region it prices. That stands in for a name this account
+            # does not list, instead of reading the unknown name as Search.
+            resolved = bool(sols) or bool(group.get("solution"))
+            if not sols:
+                sols = {str(group.get("solution") or "search")}
+            if not regions and group.get("region"):
+                regions = {group["region"]}
             sol = next(iter(sols)) if len(sols) == 1 else None
             region = next(iter(regions)) if len(regions) == 1 else None
+            # A plan written before groups carried their solution and region is read here from the deployments
+            # it names, so the headline checks can tell which solution a group prices.
+            if sol and resolved:       # a name the account does not list is read as Search below, and is not stamped as it
+                group.setdefault("solution", sol)
+            if region:
+                group.setdefault("region", region)
             allowed = quoted_regions.get(sol) if sol else None
             if sol not in quoted_regions:
                 group["monthly"] = None
                 group["unpriced_reason"] = f"{(sol or 'solution').title()} was not quoted"
+                group["left_out_of_quote"] = True
                 gap = True
                 continue
             if allowed is not None and region not in allowed:
                 group["monthly"] = None
                 group["unpriced_reason"] = f"region {region} is not on the estimator list"
+                group["left_out_of_quote"] = True
                 gap = True
                 continue
             if group.get("monthly") is None:
@@ -741,8 +764,14 @@ def _sync_plan_to_quote(acc: dict, by_solution: dict) -> None:
             bar["unpriced_reason"] = bar.get("unpriced_reason") or "unpriced"
 
 
-def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headline: float, scope: dict | None = None, billing_window: dict | None = None) -> dict:
-    """Quote integrity checks. The mean skips a check that does not apply."""
+def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headline: float, scope: dict | None = None, billing_window: dict | None = None, *, floor_monthly: float | None = None, headline_basis: dict | None = None) -> dict:
+    """Quote integrity. `quotes` and `headline` are the lines and the total the quote is printed from.
+
+    With one project per deployment as the headline they are the ceiling's lines and total, and
+    `floor_monthly` is the consolidated floor the sheet checks and Plan consistency were written against.
+    `headline_basis` is what the Headline basis check reads. Both default to the floor as the only headline.
+    The mean skips a check that does not apply.
+    """
     estimators = sz.get("estimators") or {}
     o11y = estimators.get("observability") or {}
     security = estimators.get("security") or {}
@@ -834,7 +863,8 @@ def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headl
             for sol, blk in by_solution.items()
         ],
         "written_regions": _written_regions(estimators),
-        "plan_consistency": _plan_consistency_facts(sz, by_solution, headline),
+        "plan_consistency": _plan_consistency_facts(sz, by_solution, headline if floor_monthly is None else floor_monthly),
+        "headline_basis": headline_basis,
         "billing_window": billing_window,
         "headline_monthly": headline,
         "lines": quotes,

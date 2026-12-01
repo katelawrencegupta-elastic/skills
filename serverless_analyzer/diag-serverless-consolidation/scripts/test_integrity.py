@@ -33,6 +33,12 @@ from _test_support import (  # noqa: E402
 )
 
 
+
+def _cover_pages(html: str) -> str:
+    """Page 1 and page 2. The cover keeps the figures and the chart. Page 2 holds the quote warnings."""
+    return "<section class='sec newpage'>".join(html.split("<section class='sec newpage'>")[:2])
+
+
 class EstimatorMonotoneTests(unittest.TestCase):
     def test_a_rising_step_fails_the_quote_and_leaves_the_readback(self):
         from quote_checks import _plan_row
@@ -53,14 +59,223 @@ class EstimatorMonotoneTests(unittest.TestCase):
         _stamp_reconciled_billing(acc)
         acc["sizing"]["quote_options"] = {"ech_scope": "all", "keep_serverless_spend": True, "min_priced_ecu_pct": 90, "unmeasured": "exclude"}
         acc["sizing"]["deployment_plan"] = {"bars": [
-            {"label": "Ceiling", "projects": 4, "monthly": 100},
+            {"label": "Ceiling", "projects": 4, "monthly": 100, "groups": [
+                {"names": ["a"], "solution": "observability", "region": "", "monthly": 60, "annual_year1": 720, "annual_steady_state": 720, "bulk_gb_day": 10},
+                {"names": ["b"], "solution": "security", "region": "", "monthly": 40, "annual_year1": 480, "annual_steady_state": 480, "bulk_gb_day": 4},
+            ]},
             {"label": "Floor", "projects": 1, "monthly": 400},
         ]}
         cons = build_consolidation(acc, None)
         row = next(r for r in cons["integrity"]["checks"] if r["check"] == "Estimator monotone")
         self.assertFalse(row["passed"])
         self.assertFalse(cons["integrity"]["passed"])
-        self.assertEqual(cons["savings"]["serverless_mo"], 180)     # the read-back is still the dollar
+        self.assertEqual(cons["pricing_model"]["floor"]["serverless_mo"], 180)     # the read-back is still the dollar
+        self.assertEqual(cons["pricing_model"]["model"], "1to1")
+        self.assertEqual(cons["savings"]["serverless_mo"], 100)     # the headline is the one-project-per-deployment ceiling
+
+
+def _group(name, solution, monthly, *, bulk=10, annual=None, **extra):
+    """One plan group, as `assemble_plan_bars` writes it."""
+    row = {"names": [name], "solution": solution, "region": "", "monthly": monthly, "bulk_gb_day": bulk}
+    if monthly is not None and annual is not False:
+        row.update({"monthly_unrounded": monthly, "annual_year1": monthly * 12 if annual is None else annual, "annual_steady_state": monthly * 12 if annual is None else annual})
+    row.update(extra)
+    return row
+
+
+def _account_with_ceiling(groups, *, bar_monthly=None, gap=False, projects=4):
+    acc = _quote_account(g28=10, e73=0)       # the floor is Observability 100 + Security 80
+    _stamp_reconciled_billing(acc)
+    total = sum(float(g["monthly"]) for g in groups if g.get("monthly") is not None)
+    bar = {"label": "Ceiling", "projects": projects, "monthly": total if bar_monthly is None else bar_monthly, "groups": groups}
+    if gap:
+        bar["gap"] = True
+    acc["sizing"]["deployment_plan"] = {"bars": [bar, {"label": "Floor", "projects": 1, "monthly": 180}], "floor": 1}
+    return acc
+
+
+class HeadlineBasisTests(unittest.TestCase):
+    """The printed one-project-per-deployment price is the ceiling, whole, and the checks read it."""
+
+    def _check(self, cons, name):
+        return next(row for row in cons["integrity"]["checks"] if row["check"] == name)
+
+    def test_a_ceiling_missing_a_project_is_not_the_headline(self):
+        # F3. One project with bulk came back with no price. The bar's monthly is the other projects' sum.
+        acc = _account_with_ceiling(
+            [_group("a", "observability", 220), _group("b", "observability", None, unpriced_reason="Observability sheet did not fill"), _group("d", "security", 80)],
+            gap=True,
+        )
+        cons = build_consolidation(acc, None)
+        pm = cons["pricing_model"]
+        self.assertEqual(pm["model"], "floor")
+        self.assertIn("1 of 3 projects", pm["reason"])
+        self.assertIn("b", pm["unpriced"])
+        self.assertEqual(cons["savings"]["serverless_mo"], pm["floor"]["serverless_mo"])     # not the 300 partial sum
+        self.assertIn("one_to_one_unpriced", [row["code"] for row in acc["sizing"]["diagnostics"]["estimation_limits"]])
+        self.assertTrue(any("not one project per deployment" in note for note in cons["notes"]))
+        self.assertIsNone(self._check(cons, "Headline basis")["passed"])       # the floor is the headline: n/a
+
+    def test_a_project_with_no_bulk_or_left_out_by_the_headline_is_not_a_missing_price(self):
+        # A deployment whose bundle measured no bulk has nothing to price. The headline leaves it out too.
+        acc = _account_with_ceiling(
+            [_group("a", "observability", 220), _group("idle", "observability", None, bulk=0, unpriced_reason="unpriced"), _group("d", "security", 80)],
+            gap=True,
+        )
+        cons = build_consolidation(acc, None)
+        self.assertEqual(cons["pricing_model"]["model"], "1to1")
+        self.assertEqual(cons["savings"]["serverless_mo"], 300 + (cons["savings"].get("ml_eis_mo") or 0))
+        self.assertNotIn("one_to_one_unpriced", [row["code"] for row in (acc["sizing"].get("diagnostics") or {}).get("estimation_limits", [])])
+
+    def test_the_lines_and_the_headline_the_checks_read_are_the_ceiling(self):
+        # F2. Line agreement reconciles the printed total, not the floor.
+        acc = _account_with_ceiling([_group("a", "observability", 220), _group("d", "security", 80)])
+        cons = build_consolidation(acc, None)
+        pm = cons["pricing_model"]
+        self.assertEqual([(l["solution"], l["monthly"]) for l in pm["lines"]], [("observability", 220), ("security", 80)])
+        self.assertEqual(cons["reconciliation"]["total_mo"], 180)                     # the floor stays on reconciliation
+        self.assertEqual([q["monthly"] for q in cons["reconciliation"]["quotes"]], [100, 80])
+        line = self._check(cons, "Line agreement")
+        self.assertTrue(line["passed"])
+        self.assertIn("$300.00", line["detail"])
+        basis = self._check(cons, "Headline basis")
+        self.assertTrue(basis["passed"])
+        self.assertEqual(basis["score"], 1.0)
+        # Plan consistency is the floor bar against the floor total, so a $300 headline does not fail it.
+        self.assertTrue(self._check(cons, "Plan consistency")["passed"] in (True, None))
+
+    def test_a_ceiling_that_prices_a_solution_the_headline_did_not_quote_fails_the_quote(self):
+        # Only Observability priced at the ceiling. The headline quoted Security as well.
+        acc = _account_with_ceiling([_group("a", "observability", 300)])
+        cons = build_consolidation(acc, None)
+        self.assertEqual(cons["pricing_model"]["model"], "1to1")
+        basis = self._check(cons, "Headline basis")
+        self.assertFalse(basis["passed"])
+        self.assertIn("security", basis["detail"])
+        self.assertFalse(cons["integrity"]["passed"])
+
+    def test_the_check_names_each_way_the_printed_total_can_be_wrong(self):
+        from quote_checks import _headline_basis_row
+        ok = {"applies": True, "printed_mo": 300.0, "expected_mo": 300.0, "unpriced": [], "missing": [], "extra": [], "projects": 4}
+        self.assertEqual((_headline_basis_row(ok)["score"], _headline_basis_row(ok)["passed"]), (1.0, True))
+        off = _headline_basis_row({**ok, "printed_mo": 300.0, "expected_mo": 250.0})
+        self.assertFalse(off["passed"])
+        self.assertIn("$300.00", off["detail"])
+        self.assertIn("$250.00", off["detail"])
+        self.assertAlmostEqual(off["score"], 0.667, places=3)
+        self.assertIn("ceiling prices search", _headline_basis_row({**ok, "extra": ["search"]})["detail"])
+        self.assertIn("1 project(s) at the ceiling have no price", _headline_basis_row({**ok, "unpriced": ["x"]})["detail"])
+        self.assertIsNone(_headline_basis_row({"applies": False, "reason": "why"})["passed"])
+        self.assertIsNone(_headline_basis_row(None)["passed"])
+
+    def test_headline_facts_sum_the_groups_again_and_do_not_trust_the_bar_total(self):
+        from consolidation_headline import ceiling_basis, headline_facts
+        sz = {"deployment_plan": {"bars": [{"label": "Ceiling", "projects": 2, "monthly": 999, "groups": [_group("a", "observability", 60), _group("d", "security", 40)]}]}}
+        by_solution = {"observability": {"pricing": "quotable", "total_mo": 60}, "security": {"pricing": "quotable", "total_mo": 40}}
+        basis = ceiling_basis(sz, by_solution, [], 100)
+        self.assertEqual(basis["monthly"], 100)                     # from the groups, not the bar's 999
+        facts = headline_facts(basis, sz, by_solution, 110.0, 10.0)
+        self.assertEqual(facts["expected_mo"], 110.0)               # groups 100 plus the ML line 10
+        self.assertEqual((facts["missing"], facts["extra"], facts["unpriced"]), ([], [], []))
+
+    def test_a_region_the_headline_quoted_and_the_ceiling_did_not_price_is_named(self):
+        from consolidation_headline import ceiling_basis, headline_facts
+        groups = [_group("a", "observability", 60, region="us-east-1")]
+        sz = {"deployment_plan": {"bars": [{"label": "Ceiling", "projects": 1, "monthly": 60, "groups": groups}]}}
+        by_solution = {"observability": {"pricing": "quotable", "total_mo": 100, "by_region": [
+            {"region": "us-east-1", "monthly": 60, "pricing": "quotable"}, {"region": "eu-west-1", "monthly": 40, "pricing": "quotable"}]}}
+        facts = headline_facts(ceiling_basis(sz, by_solution, [], 100), sz, by_solution, 60.0, 0)
+        self.assertEqual(facts["missing"], ["observability in eu-west-1"])
+
+    def test_a_ceiling_line_is_one_line_per_solution_and_region_with_its_annual(self):
+        from consolidation_headline import ceiling_lines
+        floor = [{"solution": "observability", "retention_months": 12}, {"solution": "search", "retention_months": None}]
+        lines = ceiling_lines([
+            _group("a", "observability", 10.004, region="r1"), _group("b", "observability", 20.004, region="r1"),
+            _group("s", "search", 50.5, region="r1", eis_with_support_mo=5.5, annual=606),
+        ], floor)
+        obs = next(l for l in lines if l["solution"] == "observability")
+        self.assertEqual((obs["monthly"], obs["projects"], obs["retention_months"]), (30.01, 2, 12))
+        self.assertEqual(obs["annual_steady_state"], round(12 * (10.004 + 20.004), 2))
+        search = next(l for l in lines if l["solution"] == "search")
+        self.assertEqual(search["annual_steady_state"], round(search["monthly"] * 12, 2))   # carries EIS: derived from the monthly
+        self.assertFalse(obs["annual_derived"])
+        derived = ceiling_lines([_group("a", "observability", 10, annual=False)], floor)[0]
+        self.assertTrue(derived["annual_derived"])
+        self.assertEqual(derived["annual_steady_state"], 120)
+
+    def test_year_agreement_allows_a_cent_of_rounding_per_sheet_and_not_per_line(self):
+        from quote_checks import _year_row
+        # 10 sheets, each annual rounded to the cent: the sum can sit 0.03 from 12 x the monthly.
+        many = {"monthly": 100.0, "monthly_unrounded": 100.0, "annual_year1": 1200.03, "annual_steady_state": 1200.03, "retention_months": 12, "projects": 10}
+        self.assertTrue(_year_row([many])["passed"])
+        single = {**many, "projects": 1}
+        self.assertFalse(_year_row([single])["passed"])
+        self.assertFalse(_year_row([{**many, "annual_steady_state": 1200.5, "annual_year1": 1200.5}])["passed"])
+
+
+class PlanGroupsCarrySolutionTests(unittest.TestCase):
+    def test_priced_groups_carry_solution_region_and_the_unrounded_monthly(self):
+        from plan_sizing import assemble_plan_bars
+        specs = [{"cut_pct": 0, "label": "Ceiling", "projects": 2, "groups": [
+            {"names": ["a"], "sheet": 0, "solution": "observability", "region": "r1"},
+            {"names": ["b"], "sheet": 1, "solution": "security", "region": "r2"},
+            {"names": ["c"], "sheet": None, "solution": "observability", "region": "r1", "bulk_gb_day": 0},
+        ]}]
+        bar = assemble_plan_bars(specs, [{"monthly": 10, "monthly_unrounded": 10.004, "annual_year1": 120, "annual_steady_state": 120}, {"monthly": 5, "monthly_unrounded": 5.0}])["bars"][0]
+        self.assertEqual([(g["solution"], g["region"]) for g in bar["groups"]], [("observability", "r1"), ("security", "r2"), ("observability", "r1")])
+        self.assertEqual(bar["groups"][0]["monthly_unrounded"], 10.004)
+        self.assertTrue(bar["gap"])     # the project with no bulk has no price, which the headline reads as nothing to price
+
+    def test_a_bar_that_priced_only_some_of_its_projects_keeps_its_gap_on_the_page_rows(self):
+        from consolidation_scope import _deployment_bars
+        sz = {"deployment_plan": {"bars": [{"label": "Ceiling", "projects": 3, "monthly": 70, "gap": True, "unpriced_reason": "b did not fill"}]}}
+        bars = _deployment_bars(sz, {}, [])
+        self.assertEqual((bars[0]["gap"], bars[0]["unpriced_reason"]), (True, "b did not fill"))
+
+    def test_a_plan_written_before_groups_carried_a_solution_is_read_from_the_names(self):
+        # Stored accounts are rebuilt from disk. An old plan has no solution on its groups.
+        acc = _account_with_ceiling([_group("o11y", "observability", 220), _group("sec", "security", 80)])
+        for group in acc["sizing"]["deployment_plan"]["bars"][0]["groups"]:
+            group.pop("solution"); group.pop("region")
+        acc["solutions"]["by_deployment"] = [
+            {"name": "o11y", "solution": "observability", "platform": "ech", "daily_raw_gb": 10, "ingest_source": "diagnostics"},
+            {"name": "sec", "solution": "security", "platform": "ech", "daily_raw_gb": 4, "ingest_source": "diagnostics"},
+        ]
+        cons = build_consolidation(acc, None)
+        self.assertEqual(cons["pricing_model"]["model"], "1to1")
+        self.assertEqual({l["solution"] for l in cons["pricing_model"]["lines"]}, {"observability", "security"})
+        self.assertTrue(next(r for r in cons["integrity"]["checks"] if r["check"] == "Headline basis")["passed"])
+
+    def test_a_project_that_cannot_be_tied_to_a_solution_is_never_read_as_observability(self):
+        from consolidation_headline import classify_groups
+        # The classifier does not default an unstamped price to a solution: it cannot be verified, so it is a failure.
+        ghost = {**_group("ghost", "observability", 220), "solution": None}
+        parts = classify_groups({"groups": [ghost, _group("d", "security", 80)]})
+        self.assertEqual([g["names"] for g in parts["failed"]], [["ghost"]])
+        self.assertEqual([g["names"] for g in parts["priced"]], [["d"]])
+
+    def test_an_unidentifiable_project_cannot_ship_a_verified_headline(self):
+        # The names are not on the account and the group names no solution. The sync reads that as Search, which the
+        # headline did not quote, so the project drops out of the ceiling and Headline basis fails the quote.
+        acc = _account_with_ceiling([_group("ghost", "observability", 220), _group("d", "security", 80)])
+        acc["sizing"]["deployment_plan"]["bars"][0]["groups"][0].pop("solution")
+        cons = build_consolidation(acc, None)
+        basis = next(r for r in cons["integrity"]["checks"] if r["check"] == "Headline basis")
+        self.assertFalse(basis["passed"])
+        self.assertIn("observability", basis["detail"])
+        self.assertFalse(cons["integrity"]["passed"])
+
+    def test_the_sync_reads_a_groups_own_solution_when_the_name_is_not_on_the_account(self):
+        from consolidation_regional import _sync_plan_to_quote
+        acc = {"sizing": {"deployment_plan": {"bars": [{"label": "Ceiling", "monthly": 90, "groups": [
+            {"names": ["x"], "solution": "observability", "region": "", "monthly": 60},
+            {"names": ["y"], "solution": "security", "region": "", "monthly": 30}]}]}}, "solutions": {"by_deployment": []}}
+        _sync_plan_to_quote(acc, {"observability": {"pricing": "quotable", "total_mo": 60}})
+        groups = acc["sizing"]["deployment_plan"]["bars"][0]["groups"]
+        self.assertEqual(groups[0]["monthly"], 60)
+        self.assertIsNone(groups[1]["monthly"])
+        self.assertTrue(groups[1]["left_out_of_quote"])      # the headline left Security out, so this is not a failed sheet
 
 
 class RegionAliasTests(unittest.TestCase):
@@ -136,7 +351,7 @@ class FixtureCrossCheckTests(unittest.TestCase):
             floor = next((bar for bar in bars if isinstance(bar, dict) and bar.get("label") == "Floor"), None)
             if floor is None or floor.get("monthly") is None or floor.get("projects") is None:
                 continue
-            headline = (cons.get("savings") or {}).get("serverless_mo")
+            headline = ((cons.get("pricing_model") or {}).get("floor") or {}).get("serverless_mo")
             if headline is None:
                 continue
             regional = plan.get("floor")
@@ -502,7 +717,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(search["total_mo"], 76.0)
         line = next(q for q in cons["reconciliation"]["quotes"] if q["solution"] == "search")
         self.assertAlmostEqual(line["monthly"], 76.0)
-        self.assertAlmostEqual(cons["savings"]["serverless_mo"], 100 + 80 + 76)
+        self.assertAlmostEqual(cons["pricing_model"]["floor"]["serverless_mo"], 100 + 80 + 76)
         self.assertTrue(any("Search EIS was not added" in note for note in cons["notes"]))
         failed = [row["check"] for row in cons["integrity"]["checks"] if row.get("passed") is False]
         self.assertIn("Search EIS data", failed)
@@ -518,7 +733,7 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(cons["ech_scope"]["status"], "unavailable")
         self.assertIsNone(cons["savings"]["list_mo"])
         self.assertIsNone(cons["savings"]["ech_list_mo"])
-        self.assertEqual(cons["savings"]["serverless_mo"], 180)
+        self.assertEqual(cons["pricing_model"]["floor"]["serverless_mo"], 180)
         self.assertIsNone((cons.get("ech_recent_months_priced") or {}).get("average"))
         html = render_consolidation_html({**acc, "consolidation": cons, "cloud": {"summary": {}}})
         self.assertIn("$180", html)
@@ -600,7 +815,7 @@ class ReviewRegressionTests(unittest.TestCase):
         labelled = [round(row["cost"] + row.get("unvalidated", 0.0), 2) for row in months]
         whole = [row["cost"] for row in cons["ech_recent_months"]["months"]]
         self.assertTrue(priced and priced != whole)
-        cover = render_consolidation_html({**acc, "consolidation": cons}).split("<section class='sec newpage'>", 1)[0]
+        cover = _cover_pages(render_consolidation_html({**acc, "consolidation": cons}))
         for value in labelled:
             self.assertIn(f">${value:,.0f}<", cover)
         for value in set(whole) - set(labelled):
@@ -672,7 +887,7 @@ class ReviewRegressionTests(unittest.TestCase):
         # The pricing never sees it.
         self.assertNotIn("sec", {n for g in cons["architecture"]["groups"] for n in g.get("deployments", [])})
         # And the cover says so.
-        cover = render_consolidation_html({**acc, "consolidation": cons}).split("<section class='sec newpage'>", 1)[0]
+        cover = _cover_pages(render_consolidation_html({**acc, "consolidation": cons}))
         self.assertIn("Cannot be moved:", cover)
         self.assertIn("stays on ECH, region not offered on Serverless", cover)
         self.assertIn("asia-east1", cover)
@@ -681,9 +896,75 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(ws["serverless_plus_stays_mo"], cons["savings"]["serverless_mo"] + support["stays_on_ech_mo"], places=1)
         self.assertAlmostEqual(ws["ech_today_mo"], cons["savings"]["ech_list_mo"] + support["stays_on_ech_mo"], places=1)
         self.assertIn("How it carries over", cover)
-        # The carried-over ECH is part of the total monthly spend, as a stat on the cover.
-        self.assertIn("Total monthly after consolidation", cover)
+        # The carried-over ECH is part of the total monthly spend: the after bar and its table row on the cover.
+        self.assertIn("After consolidation", cover)
         self.assertIn(f"${round(ws['serverless_plus_stays_mo']):,}", cover)
+
+    def test_one_project_per_deployment_is_the_headline_and_the_floor_is_the_option(self):
+        acc = _quote_account(g28=10, e73=0)
+        _stamp_reconciled_billing(acc)
+        acc["sizing"]["deployment_plan"] = {"bars": [
+            {"label": "Ceiling", "projects": 4, "monthly": 300, "groups": [
+                {"names": ["a", "b", "c"], "solution": "observability", "region": "", "monthly": 220, "monthly_unrounded": 220, "annual_year1": 2640, "annual_steady_state": 2640, "bulk_gb_day": 10},
+                {"names": ["d"], "solution": "security", "region": "", "monthly": 80, "monthly_unrounded": 80, "annual_year1": 960, "annual_steady_state": 960, "bulk_gb_day": 4},
+            ]},
+            {"label": "Floor", "projects": 1, "monthly": 180},
+        ], "floor": 1}
+        cons = build_consolidation(acc, None)
+        pm = cons["pricing_model"]
+        self.assertEqual(pm["model"], "1to1")
+        self.assertEqual(pm["projects"], 4)
+        self.assertEqual((pm["annual_year1"], pm["annual_steady_state"]), (3600, 3600))     # the sheets' own annuals, summed by line
+        self.assertEqual(pm["floor"]["serverless_mo"], 180)
+        self.assertEqual(pm["floor"]["projects"], 1)
+        ml = cons["savings"].get("ml_eis_mo") or 0
+        self.assertAlmostEqual(cons["savings"]["serverless_mo"], 300 + ml)
+        if cons["savings"].get("ech_list_mo"):
+            self.assertAlmostEqual(cons["savings"]["list_mo"], cons["savings"]["ech_list_mo"] - cons["savings"]["serverless_mo"], places=1)
+        # The estimator read-backs the checks ran on are the floor, and stay untouched.
+        self.assertAlmostEqual(cons["reconciliation"]["total_mo"], 180)
+
+    def test_a_plan_with_no_priced_ceiling_keeps_the_floor_headline(self):
+        acc = _quote_account(g28=10, e73=0)
+        _stamp_reconciled_billing(acc)
+        acc["sizing"]["deployment_plan"] = {"bars": [{"label": "Ceiling", "projects": 4, "monthly": None, "gap": True}]}
+        cons = build_consolidation(acc, None)
+        self.assertEqual(cons["pricing_model"]["model"], "floor")
+        self.assertEqual(cons["savings"]["serverless_mo"], cons["pricing_model"]["floor"]["serverless_mo"])
+
+    def test_plan_bars_sum_the_sheets_own_annual_cells(self):
+        from plan_sizing import assemble_plan_bars
+        specs = [{"cut_pct": 0, "label": "Ceiling", "projects": 2, "groups": [{"names": ["a"], "sheet": 0}, {"names": ["b"], "sheet": 1}]}]
+        full = assemble_plan_bars(specs, [{"monthly": 10, "annual_year1": 120, "annual_steady_state": 121}, {"monthly": 5, "annual_year1": 60, "annual_steady_state": 60}])
+        self.assertEqual((full["bars"][0]["annual_year1"], full["bars"][0]["annual_steady_state"]), (180, 181))
+        # A sheet with no annual cell leaves the bar with none: nothing is estimated from monthly × 12.
+        part = assemble_plan_bars(specs, [{"monthly": 10, "annual_year1": 120, "annual_steady_state": 121}, {"monthly": 5}])
+        self.assertNotIn("annual_year1", part["bars"][0])
+        self.assertEqual(part["bars"][0]["monthly"], 15)
+
+    def test_the_report_runs_in_the_agreed_page_order(self):
+        import re
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        cons = build_consolidation(acc, None)
+        html = render_consolidation_html({**acc, "consolidation": cons})
+        titles = re.findall(r"<h2>(.*?)</h2>", html)
+        self.assertEqual(titles[:2], ["Quote warnings and notes", "Sizing inputs used in the estimates"])
+        # The cover is the reduction and the confidence score. The ECH, serverless and carried-over boxes are gone.
+        cover = html.split("<section class='sec newpage'>", 1)[0]
+        self.assertNotIn("Monthly ECH billed cost", cover)
+        self.assertNotIn("Total monthly after consolidation", cover)
+        self.assertIn("Confidence", cover)
+        # Pages that were folded into the ceiling and floor pages, or dropped.
+        for gone in ("Serverless cost per cluster, from one project each down to the floor",
+                     "Monthly estimate as deployments become projects",
+                     "What if data is kept longer, or the fleet is busier",
+                     "One project per solution in each region",
+                     "One project per solution, not one per deployment"):
+            self.assertNotIn(gone, titles)
+        self.assertFalse([t for t in titles if "cluster overhead" in t])
+        if cons.get("deployment_plan"):
+            self.assertIn("Estimated cost: one serverless project per ECH deployment (1:1)", titles)
+            self.assertIn("Consolidation option: the floor number of projects", titles)
 
     def test_every_us_swap_lands_on_an_offered_region_of_the_same_provider(self):
         from serverless_regions import SERVERLESS_REGIONS, US_SWAPS, serverless_supports, us_alternative
@@ -740,7 +1021,7 @@ class ReviewRegressionTests(unittest.TestCase):
         # It stays in the comparison: it is priced, in the other region.
         from consolidation_scope import comparison_deployment_names
         self.assertIn("sec", comparison_deployment_names(cons["ech_scope"]))
-        cover = render_consolidation_html({**acc, "consolidation": cons}).split("<section class='sec newpage'>", 1)[0]
+        cover = _cover_pages(render_consolidation_html({**acc, "consolidation": cons}))
         self.assertIn("Region change assumed", cover)
         self.assertIn("southcentralus to centralus", cover)
         self.assertIn("cannot change region after it is created", cover)
@@ -834,7 +1115,7 @@ class ReviewRegressionTests(unittest.TestCase):
         cons = build_consolidation(acc, None)
         months = cons["ech_recent_months_priced"]["months"]
         self.assertTrue(all(m["stays_on_ech"] > 0 for m in months))
-        cover = render_consolidation_html({**acc, "consolidation": cons}).split("<section class='sec newpage'>", 1)[0]
+        cover = _cover_pages(render_consolidation_html({**acc, "consolidation": cons}))
         self.assertIn("Monthly spend: last 3 months on ECH, and after consolidation", cover)
         self.assertIn("ECH carried over, region not offered on Serverless", cover)
         self.assertIn("that cannot move because Serverless is not offered in the region", cover)
@@ -866,7 +1147,7 @@ class ReviewRegressionTests(unittest.TestCase):
         cons = build_consolidation(acc, None)
         scope = cons["ech_scope"]
         self.assertAlmostEqual(scope["compared_share_pct"], round(100 * scope["in_comparison_mo"] / scope["window_mo"], 1))
-        cover = render_consolidation_html({**acc, "consolidation": cons}).split("<section class='sec newpage'>", 1)[0]
+        cover = _cover_pages(render_consolidation_html({**acc, "consolidation": cons}))
         self.assertIn(f"Compared on {scope['compared_share_pct']:.0f}% of the ECH bill", cover)
         self.assertIn("No serverless price", cover)
         # The chat headline carries it too.
@@ -881,7 +1162,7 @@ class ReviewRegressionTests(unittest.TestCase):
         header = html.split("</header>", 1)[0]
         self.assertIn("304 ECU/mo", header)                        # the whole window, 10 a day
         self.assertNotIn("182 ECU/mo", header)                     # not the 6 a day that is compared
-        cover = html.split("<section class='sec newpage'>", 1)[0]
+        cover = _cover_pages(html)
         self.assertIn(">2 deployments", cover)                     # the ECH bar bills for the two priced ones
         # The one deployment with no bundle is shown greyed out and called unvalidated, not compared.
         self.assertIn("#C9CED6", cover)
