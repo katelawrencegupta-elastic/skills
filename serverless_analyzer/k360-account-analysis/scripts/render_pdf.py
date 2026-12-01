@@ -3820,11 +3820,69 @@ def cost_table_section(acc: dict) -> str:
     return section("Cost per deployment", body, new_page=True)
 
 
+def _project_pricing_table(acc: dict) -> str | None:
+    """Every 1:1 project with its own inputs and price, not a roll-up by solution or region.
+
+    A Search project takes its region's measured query rates scaled by its share of the region's Search store,
+    which is what its estimator sheet was given. None when there is no per-project price to show.
+    """
+    c = acc.get("consolidation") or {}
+    est = [e for e in (c.get("one_to_one_estimates") or []) if isinstance(e, dict) and e.get("url")]
+    if not est or (c.get("pricing_model") or {}).get("model") != "1to1":
+        return None
+    plan_rows = {r.get("name"): r for r in ((c.get("per_cluster_plan") or {}).get("rows") or []) if isinstance(r, dict)}
+    cost_rows = {r.get("name"): r for r in ((c.get("cost_by_deployment") or {}).get("rows") or []) if isinstance(r, dict)}
+    regions = (acc.get("workload") or {}).get("regions") or {}
+    region_store: dict[str, float] = {}
+    for r in plan_rows.values():
+        if r.get("solution") == "search":
+            region_store[str(r.get("region"))] = region_store.get(str(r.get("region")), 0.0) + float(r.get("stored_gb") or 0)
+    months = c.get("estimate_months")
+    rows, tones = [], []
+    tot_project = tot_ml = 0.0
+    for e in est:
+        name = (e.get("names") or ["—"])[0]
+        plan = plan_rows.get(name) or {}
+        cost = cost_rows.get(name) or {}
+        solution = str(e.get("solution") or "")
+        stored = float(plan.get("stored_gb") or 0)
+        peak = nonpeak = share = "—"
+        if solution == "search":
+            block = ((regions.get(str(e.get("region"))) or {}).get("search")) or {}
+            total = region_store.get(str(e.get("region"))) or 0.0
+            frac = (stored / total) if total else None
+            if frac is not None and block:
+                share = f"{100 * frac:.0f}%"
+                peak = f"{float((block.get('peak') or {}).get('qps') or 0) * frac:,.1f}"
+                nonpeak = f"{float((block.get('nonpeak') or {}).get('qps') or 0) * frac:,.1f}"
+        ml = float(cost.get("ml_mo") or 0)
+        tot_project += float(e.get("monthly") or 0)
+        tot_ml += ml
+        rows.append([
+            name, solution.title(), e.get("region") or "—", n0(stored) if stored else "—",
+            bulk_cell(plan.get("bulk_gb_day")) if solution != "search" else "—",
+            str(months) if solution != "search" and months is not None else "—",
+            share, peak, nonpeak,
+            usd(e.get("monthly")), usd(ml) if ml else "—", usd(float(e.get("monthly") or 0) + ml),
+            link(e.get("url"), "Open"),
+        ])
+        tones.append(None)
+    rows.append(["Total", f"{len(est)} projects", "", n0(sum(float((plan_rows.get(((e.get('names') or ['—'])[0])) or {}).get('stored_gb') or 0) for e in est)), "", "", "", "", "",
+                 usd(tot_project), usd(tot_ml), usd(tot_project + tot_ml), ""])
+    tones.append(None)
+    return "<div class='pc'><h3>Every 1:1 project: its inputs and its price</h3>" + table(
+        ["Project", "Solution", "Region", "Stored GB", "Bulk GB/day", "Kept (mo)", "Share of region store", "Peak QPS", "Non-peak QPS",
+         "Estimate $/mo", "ML carried $/mo", "Total $/mo", ""],
+        rows, ["left", "left", "left", "right", "right", "right", "right", "right", "right", "right", "right", "right", "left"], tones,
+    ) + "</div>"
+
+
 def sizing_inputs_section(acc: dict) -> str:
     """Page 3: every input the estimators were given, by project, with the fleet totals they come from."""
     sz = acc.get("sizing") or {}
     c = acc.get("consolidation") or {}
-    body = serverless_component_slide(acc, bare=True, beside=True)
+    per_project = _project_pricing_table(acc)
+    body = per_project if per_project else serverless_component_slide(acc, bare=True, beside=True)
     projects = [p for p in ((sz.get("estimators") or {}).get("projects") or []) if isinstance(p, dict)]
 
     def _num(v, places: int = 0) -> str:
@@ -3856,6 +3914,8 @@ def sizing_inputs_section(acc: dict) -> str:
     search_rows = []
     support = _txt(sz.get("support_tier"))
     for p in projects:
+        if per_project:
+            break  # the per-project table above is the Search sizing: one row per project, not one per region
         if (p.get("solution") or p.get("kind")) != "search":
             continue
         rb = p.get("readback") or {}
@@ -3869,6 +3929,12 @@ def sizing_inputs_section(acc: dict) -> str:
     notes = []
     if cell_rows:
         notes.append("Observability monthly GB is bulk GB/day × 730 ÷ 24, written to the sheet's Option 1 cells, G19 for logs and traces and G20 for TSDS metrics. Kept is the store-weighted average index retention, rounded up to a whole month.")
+    if per_project:
+        notes.append(
+            "Each row is one ECH deployment priced as its own serverless project on its own estimator sheet. A Search project takes its region's measured query rates "
+            "from the service proxy request logs, scaled by its share of the region's Search store. Search disk is the measured local store. Ingest comes from the bundles; "
+            "where a region's bundles measured no bulk rate it is written at a floor, so the price understates any real ingest. ML carried is an EIS estimate, not an estimator read-back."
+        )
     if search_rows:
         notes.append("Search disk is the measured local store. Query rates, query complexity and hour shares come from the service proxy request logs, and docs/s and document size from the bundles. The VCU figures are the estimator's result for those inputs.")
     if sz.get("feature_tier"):

@@ -1092,3 +1092,46 @@ class OneToOneEstimatesTests(unittest.TestCase):
         got = one_to_one_estimates(plan)
         self.assertEqual([(e["names"], e["monthly"], e["url"]) for e in got], [(["a"], 800.0, "https://sheet/a"), (["b"], 400.0, "https://sheet/b")])
         self.assertEqual(one_to_one_estimates(None), [])
+
+
+class ProjectPricingTableTests(unittest.TestCase):
+    def acc(self):
+        return {
+            "workload": {"regions": {"us-central1": {"search": {"peak": {"qps": 100.0}, "nonpeak": {"qps": 50.0}}}}},
+            "consolidation": {
+                "pricing_model": {"model": "1to1"},
+                "estimate_months": 1,
+                "one_to_one_estimates": [
+                    {"names": ["s1"], "solution": "search", "region": "us-central1", "monthly": 800.0, "url": "https://sheet/s1"},
+                    {"names": ["s2"], "solution": "search", "region": "us-central1", "monthly": 400.0, "url": "https://sheet/s2"},
+                    {"names": ["o1"], "solution": "observability", "region": "us-central1", "monthly": 300.0, "url": "https://sheet/o1"},
+                ],
+                "per_cluster_plan": {"rows": [
+                    {"name": "s1", "solution": "search", "region": "us-central1", "stored_gb": 75.0, "bulk_gb_day": 0.0},
+                    {"name": "s2", "solution": "search", "region": "us-central1", "stored_gb": 25.0, "bulk_gb_day": 0.0},
+                    {"name": "o1", "solution": "observability", "region": "us-central1", "stored_gb": 10.0, "bulk_gb_day": 5.0},
+                ]},
+                "cost_by_deployment": {"rows": [{"name": "s1", "ml_mo": 100.0}, {"name": "s2", "ml_mo": 0.0}, {"name": "o1", "ml_mo": 0.0}]},
+            },
+        }
+
+    def test_every_project_has_its_own_row_inputs_and_price(self):
+        from render_pdf import _project_pricing_table
+        html = _project_pricing_table(self.acc())
+        for name in ("s1", "s2", "o1"):
+            self.assertIn(f">{name}<", html)
+        self.assertIn("75%", html)   # s1's share of the region's Search store
+        self.assertIn("75.0", html)  # 100 peak QPS x 75%
+        self.assertIn("37.5", html)  # 50 non-peak QPS x 75%
+        self.assertIn("$900", html)  # s1: $800 estimate plus $100 ML
+        self.assertIn("3 projects", html)
+        self.assertIn("$1,500", html)  # 800 + 400 + 300 estimates
+
+    def test_no_table_without_a_1to1_price_or_sheets(self):
+        from render_pdf import _project_pricing_table
+        acc = self.acc()
+        acc["consolidation"]["pricing_model"] = {"model": "floor"}
+        self.assertIsNone(_project_pricing_table(acc))
+        acc = self.acc()
+        acc["consolidation"]["one_to_one_estimates"] = []
+        self.assertIsNone(_project_pricing_table(acc))
