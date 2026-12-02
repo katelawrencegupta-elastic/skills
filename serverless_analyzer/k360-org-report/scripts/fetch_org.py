@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
@@ -46,10 +49,25 @@ DEP_NAME_AGG = {
 }
 COMPOSITE_MAX_PAGES = 10000
 ES_RETRIES = 3
-# The index-telemetry (workload) fetch reads every index of the org, in batches. One call is bounded
-# (180 s, retried), but a big fleet has dozens of batches, so the fetch as a whole gets this long. Past
-# it the batches already read are dropped and Search is not quoted from a partial index set.
-WORKLOAD_BUDGET_S = 900
+# The index-telemetry (workload) fetch reads every index of the org, in batches, a few at a time. One
+# call is bounded (180 s, retried), but a big fleet has dozens of batches, so the fetch as a whole has a
+# budget: WORKLOAD_BATCH_BUDGET_S per batch, shared by the workers, never less than WORKLOAD_BUDGET_MIN_S.
+# Past it the batches already read are dropped and Search is not quoted from a partial index set.
+WORKLOAD_BATCH_BUDGET_S = 60
+WORKLOAD_BUDGET_MIN_S = 300
+WORKLOAD_WORKERS = 4
+
+
+def workload_workers() -> int:
+    """Concurrent histogram batches. K360_WORKLOAD_WORKERS overrides it; 1 reads them one at a time."""
+    try:
+        return max(1, int(os.environ.get("K360_WORKLOAD_WORKERS") or WORKLOAD_WORKERS))
+    except ValueError:
+        return WORKLOAD_WORKERS
+
+
+def workload_budget_s(batches: int, workers: int) -> float:
+    return max(float(WORKLOAD_BUDGET_MIN_S), WORKLOAD_BATCH_BUDGET_S * batches / max(1, workers))
 # A storage snapshot older than this many days before the range end is stale.
 STORAGE_STALE_DAYS = 45
 # A deployment with no bill in this many days before the range end is not in org stored GB.
@@ -502,37 +520,63 @@ def _workload_histogram_body(org: dict, hist_range: dict, chunk: list[str]) -> d
 
 
 def _workload_histogram(base: str, key: str, org: dict, hist_range: dict, names: list[str],
-                        deadline: float | None = None, status: dict | None = None) -> list[dict]:
-    """Daily max counters for `names`, in batches that stay under the bucket limit.
+                        deadline: float | None = None, status: dict | None = None,
+                        workers: int = 1) -> list[dict]:
+    """Daily max counters for `names`, in batches that stay under the bucket limit, `workers` at a time.
 
-    `deadline` is a `time.monotonic()` instant. When it passes, or a batch fails for good, the reading
-    stops and `status["complete"]` is False: the rows returned are a partial index set and must not be
-    quoted. `status` also carries the batch counts and the reason.
+    `deadline` is a `time.monotonic()` instant. When it passes, or a batch fails for good, no further
+    batch is started and `status["complete"]` is False: the rows returned are a partial index set and
+    must not be quoted. `status` also carries the batch counts and the reason. Batches are merged in
+    order on the calling thread, so the result does not depend on which finished first.
     """
-    merged: dict[str, dict[str, dict]] = {}
-    batches = (len(names) + _WORKLOAD_HIST_BATCH - 1) // _WORKLOAD_HIST_BATCH
+    batches = [names[start:start + _WORKLOAD_HIST_BATCH] for start in range(0, len(names), _WORKLOAD_HIST_BATCH)]
+    total = len(batches)
     status = status if status is not None else {}
-    status.update({"complete": True, "batches": batches, "done": 0})
-    for number, start in enumerate(range(0, len(names), _WORKLOAD_HIST_BATCH), 1):
-        chunk = names[start:start + _WORKLOAD_HIST_BATCH]
+    status.update({"complete": True, "batches": total, "done": 0})
+    stop = threading.Event()
+    lock = threading.Lock()
+
+    def read(number: int):
+        chunk = batches[number - 1]
+        if stop.is_set():
+            return None
         began = time.monotonic()
-        _progress(f"workload histogram batch {number}/{batches} ({len(chunk)} indices) start")
+        _progress(f"workload histogram batch {number}/{total} ({len(chunk)} indices) start")
         try:
             hist = es_post(
                 base, key, "cloud-tracker-index_telemetry-*/_search",
                 _workload_histogram_body(org, hist_range, chunk), deadline=deadline,
             )
         except (TimeoutError, OSError, SystemExit) as exc:
-            _progress(f"workload histogram batch {number}/{batches} FAILED after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
-            status.update({"complete": False, "reason": f"batch {number} of {batches}: {str(exc)[:200]}"})
-            break
-        status["done"] = number
-        _progress(f"workload histogram batch {number}/{batches} ok in {time.monotonic() - began:.1f}s")
+            stop.set()
+            _progress(f"workload histogram batch {number}/{total} FAILED after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
+            with lock:
+                if status.get("complete"):
+                    status.update({"complete": False, "reason": f"batch {number} of {total}: {str(exc)[:200]}"})
+            return None
+        _progress(f"workload histogram batch {number}/{total} ok in {time.monotonic() - began:.1f}s")
+        return hist
+
+    began_all = time.monotonic()
+    numbers = list(range(1, total + 1))
+    if workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(read, numbers))
+    else:
+        results = [read(n) for n in numbers]
+    merged: dict[str, dict[str, dict]] = {}
+    for hist in results:
+        if hist is None:
+            continue
+        status["done"] += 1
         for bucket in (hist.get("aggregations") or {}).get("by_day", {}).get("buckets") or []:
             day = str(bucket.get("key_as_string") or "")[:10]
             slot = merged.setdefault(day, {})
             for row in (bucket.get("by_idx") or {}).get("buckets") or []:
                 slot[row["key"]] = row
+    if status["done"] < total and status.get("complete"):
+        status.update({"complete": False, "reason": f"only {status['done']} of {total} batches were read"})
+    _progress(f"workload histogram: {status['done']}/{total} batches in {time.monotonic() - began_all:.1f}s with {workers} worker(s)")
     return [
         {"key_as_string": f"{day}T00:00:00.000Z", "by_idx": {"buckets": list(rows.values())}}
         for day, rows in sorted(merged.items())
@@ -620,10 +664,13 @@ def fetch_workload(
             empty["notes"] = ["index telemetry composite did not finish; Search is not quoted from a partial index set"]
         return empty
 
-    _progress(f"workload: {len(names)} indices, reading in batches (budget {WORKLOAD_BUDGET_S}s)")
+    workers = workload_workers()
+    batch_count = (len(names) + _WORKLOAD_HIST_BATCH - 1) // _WORKLOAD_HIST_BATCH
+    budget = workload_budget_s(batch_count, workers)
+    _progress(f"workload: {len(names)} indices in {batch_count} batches, {workers} at a time (budget {budget:.0f}s)")
     hist_status: dict = {}
     day_buckets = _workload_histogram(
-        base, key, org, hist_range, names, deadline=time.monotonic() + WORKLOAD_BUDGET_S, status=hist_status,
+        base, key, org, hist_range, names, deadline=time.monotonic() + budget, status=hist_status, workers=workers,
     )
     if not hist_status.get("complete"):
         # A partial index set undercounts search and ingest, so none of it is used.
