@@ -789,13 +789,17 @@ def _plan_consistency_row(block: dict | None) -> dict:
 
 
 def _billing_window_row(window: dict | None) -> dict:
-    """Fail when an earlier priced month is under half the latest month, or over double it.
+    """Report an earlier priced month under half the latest month, or over double it. Never fails the quote.
 
-    Either way the window does not represent what the account pays now. The comparison is then the latest
-    month, which is the honest figure but a narrower one than the window suggests, so the check still says
-    the bill moved. The one exception is a bill that grew into its latest month (`headline_basis`
-    `peak_complete_month`): the headline is already that month's peak, so the ramp cannot mislead it.
-    A bill that fell back has no such exception, because the drop is exactly what would be overstated.
+    The window is unstable when any priced month sits outside [latest x BILLING_WINDOW_MIN_SHARE, latest /
+    BILLING_WINDOW_MIN_SHARE] (`consolidation_regional.recent_ech_months_priced`). The headline compares the
+    latest complete month, never the average, so a bill that ramped up or fell back cannot overstate or
+    understate the reduction: the figure on the page is what the account pays now. The check therefore reports
+    the move and lowers confidence, and does not block.
+
+    * A bill that grew into its latest month (`headline_basis` `peak_complete_month`) scores 1.0: the headline is
+      that month's peak, so the ramp cannot mislead it.
+    * Any other unstable window scores 0.0, because the earlier months say the fleet was a different size.
     Fewer than two months is n/a.
     """
     window = window or {}
@@ -803,30 +807,33 @@ def _billing_window_row(window: dict | None) -> dict:
     if len(months) < 2 or window.get("stable") is None:
         return _integrity_row("Billing window", None, None, "Fewer than two priced months were recorded.")
     latest = months[-1]
+    latest_cost = float(latest.get("cost") or 0)
     if window.get("stable"):
         return _integrity_row(
             "Billing window",
             1.0,
             True,
-            f"Each of {len(months)} months is at least half of {latest.get('month')} (${float(latest.get('cost') or 0):,.2f}).",
+            f"Each of {len(months)} months is within the bound of {latest.get('month')} (${latest_cost:,.2f}).",
         )
     earlier = ", ".join(f"{row.get('month')} ${float(row.get('cost') or 0):,.2f}" for row in months[:-1])
     if window.get("headline_basis") == "peak_complete_month":
-        # An average would sit far below what the account pays now. The headline takes the highest month, so the
-        # unstable window no longer misleads it. The months stay named so the ramp is still on the page.
-        return _integrity_row(
+        row = _integrity_row(
             "Billing window",
             1.0,
             True,
-            f"The bill moved between months ({earlier}, then {latest.get('month')} ${float(latest.get('cost') or 0):,.2f}). "
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
             "The headline compares the highest month, not the average.",
         )
-    return _integrity_row(
-        "Billing window",
-        0.0,
-        False,
-        f"The comparison is {latest.get('month')} ${float(latest.get('cost') or 0):,.2f}. Not averaged: {earlier}.",
-    )
+    else:
+        row = _integrity_row(
+            "Billing window",
+            0.0,
+            True,
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
+            f"The headline compares {latest.get('month')}, the latest complete month, not an average. The quote is still produced.",
+        )
+    row["warning"] = True
+    return row
 
 
 def _share_limit_row(name: str, coverage: dict | None, key: str, limit: float, noun: str, *, blocks_quote: bool = True) -> dict:

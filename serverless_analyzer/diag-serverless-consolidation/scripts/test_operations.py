@@ -685,7 +685,8 @@ class PhaseGuardTests(unittest.TestCase):
         self.assertEqual(priced["comparison_basis"], "latest_complete_month")
         scored = integrity_score({"billing_window": priced})
         row = next(item for item in scored["checks"] if item["check"] == "Billing window")
-        self.assertFalse(row["passed"])
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
         acc["consolidation"] = {
             "savings": {"serverless_mo": 2600, "list_mo": None, "ech_list_mo": None, "list_pct": None},
             "ech_scope": {"status": "unavailable"},

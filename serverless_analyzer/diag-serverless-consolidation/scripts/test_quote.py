@@ -947,9 +947,14 @@ class BillingWindowPeakTests(unittest.TestCase):
         from quote_checks import _billing_window_row
         months = [{"month": "2026-09", "cost": 685.03}, {"month": "2026-10", "cost": 8138.43}, {"month": "2026-11", "cost": 14256.55}]
         unstable = {"months": months, "stable": False}
-        self.assertFalse(_billing_window_row(unstable)["passed"])
+        # Neither shape blocks the quote: the comparison is already the latest month. Both are warnings.
+        plain = _billing_window_row(unstable)
+        self.assertTrue(plain["passed"])
+        self.assertTrue(plain["warning"])
         peak = _billing_window_row({**unstable, "headline_basis": "peak_complete_month"})
         self.assertTrue(peak["passed"])
+        self.assertTrue(peak["warning"])
+        self.assertEqual(peak["score"], 1.0)
         self.assertIn("highest month", peak["detail"])
 
 
@@ -1390,12 +1395,24 @@ class BillingWindowSymmetryTests(unittest.TestCase):
         self.assertTrue(self.stable_for([100000.0, 80000.0, 60000.0])["stable"])
         self.assertTrue(self.stable_for([60000.0, 80000.0, 100000.0])["stable"])
 
-    def test_a_bill_that_fell_back_does_not_get_the_peak_exception(self):
+    def test_a_bill_that_fell_back_is_a_warning_and_scores_zero(self):
         from quote_checks import _billing_window_row
         months = [{"month": "2026-09", "cost": 200000.0}, {"month": "2026-10", "cost": 62000.0}, {"month": "2026-11", "cost": 60000.0}]
-        # The headline is the latest month, so the growth exception must not fire and the check still reports.
+        # The headline is the latest month, so nothing is overstated. The check still reports the move and
+        # still lowers confidence (score 0), but it does not fail the quote.
         row = _billing_window_row({"months": months, "stable": False, "headline_basis": "latest_complete_month"})
-        self.assertFalse(row["passed"])
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertEqual(row["score"], 0.0)
+        self.assertIn("2026-09", row["detail"])
+
+    def test_a_fell_back_bill_does_not_fail_integrity_or_the_chat_line(self):
+        from quote_checks import integrity_score
+        months = [{"month": "2026-09", "cost": 120000.0}, {"month": "2026-10", "cost": 118000.0}, {"month": "2026-11", "cost": 70000.0}]
+        scored = integrity_score({"billing_window": {"months": months, "stable": False, "headline_basis": "latest_complete_month"}})
+        row = next(item for item in scored["checks"] if item["check"] == "Billing window")
+        self.assertTrue(row["warning"])
+        self.assertNotIn("Billing window", [c["check"] for c in scored["checks"] if c.get("passed") is False])
 
 
 class SupportCalloutWordingTests(unittest.TestCase):
