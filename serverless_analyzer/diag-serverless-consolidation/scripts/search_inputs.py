@@ -1,8 +1,10 @@
 """Exact Search workload per region: the proxy logs for search and diagnostics for ingest.
 
 A region's Search project is the Search-classified deployments in that region. Their traffic comes
-from `proxy_logs.search_workload`, queried for exactly those deployment ids, so nothing is scaled by
-a store share. Ingest comes from the diagnostic bundles: bytes/sec is the measured bulk rate, the
+from `proxy_logs.search_workload`, queried for exactly those deployment ids, so the regional rate is
+measured. A region with several Search deployments is read as one workload, so a project that holds
+only some of them takes its share of that rate by store (`project_inputs`, `search_allocation`); a
+project that holds the whole region takes it unscaled. Ingest comes from the diagnostic bundles: bytes/sec is the measured bulk rate, the
 average document is local primary store bytes over primary documents, and the active hours are the
 whole 730-hour month, because a bundle holds counters and no hour-by-hour pattern.
 """
@@ -153,6 +155,47 @@ def settings(env: dict) -> tuple[str, str]:
     """PROXY_LOGS_URL and PROXY_LOGS_API_KEY from .env, or the process environment."""
     merged = {k: env.get(k) or os.environ.get(k) for k in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY")}
     return proxy_logs.proxy_settings(merged)
+
+
+def search_allocation(acc: dict) -> dict | None:
+    """How a region's measured Search load is divided across its deployments, or None when nothing is divided.
+
+    The proxy logs are read for a region's Search deployments together, so the regional QPS is measured and the
+    split between deployments is not. `project_inputs` gives each deployment's own sheet its share of the
+    region's Search store. A region with one Search deployment is exact. The share is the only thing a
+    deployment's Search price rests on that was not measured for that deployment.
+    """
+    workload_regions = (acc.get("workload") or {}).get("regions")
+    if not isinstance(workload_regions, dict):
+        return None
+    region_by_name = {
+        d.get("name"): d.get("region")
+        for d in ((acc.get("cloud") or {}).get("by_deployment") or []) if d.get("region")
+    }
+    by_region: dict[str, list[dict]] = defaultdict(list)
+    for dep in (acc.get("solutions") or {}).get("by_deployment") or []:
+        if dep.get("platform") == "serverless" or dep.get("ingest_source") == "unsupported_region":
+            continue
+        if (dep.get("solution") or "search") != "search" or not dep.get("deployment_id"):
+            continue
+        region = region_by_name.get(dep.get("name")) or "unknown region"
+        if (workload_regions.get(region) or {}).get("search"):
+            by_region[region].append({"name": dep.get("name"), "store_bytes": float(dep.get("store_bytes") or 0)})
+    regions = {}
+    for region, deps in by_region.items():
+        total = sum(d["store_bytes"] for d in deps)
+        if len(deps) < 2 or total <= 0:
+            continue
+        regions[region] = {
+            "store_gb": round(total / BYTES_PER_GB, 2),
+            "deployments": [
+                {"name": d["name"], "store_share_pct": round(100 * d["store_bytes"] / total, 1)}
+                for d in sorted(deps, key=lambda d: -d["store_bytes"])
+            ],
+        }
+    if not regions:
+        return None
+    return {"basis": "store_share", "regions": regions}
 
 
 def regional_block(workload: dict | None, region: str) -> dict | None:

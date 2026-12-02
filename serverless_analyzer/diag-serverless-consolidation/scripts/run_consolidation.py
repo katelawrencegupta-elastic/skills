@@ -37,7 +37,7 @@ sys.path.insert(0, str(K360_SCRIPTS))
 from consolidation import apply_quote_lookback, billed_series, build_consolidation  # noqa: E402
 from diag_inputs import ESTIMATE_MONTHS  # noqa: E402
 from privacy import seal_text  # noqa: E402
-from render_pdf import export_documents  # noqa: E402
+from render_pdf import export_documents, support_uplift_drivers  # noqa: E402
 from report_md import render  # noqa: E402
 from run_account_analysis import (  # noqa: E402
     _est,
@@ -522,6 +522,15 @@ def _region_matches(estimators: dict) -> list[dict]:
     return rows
 
 
+# Charges the ECH bill carries that the serverless estimate does not price. Named in every brief so a summary
+# cannot state the number without them.
+EXCLUDED_FROM_ESTIMATE = (
+    "data transfer out",
+    "cross-project search",
+    "Private Link",
+)
+
+
 def consolidation_brief(acc: dict) -> dict:
     """Quote slice for the diagnostic skill. The account-summary brief stays separate."""
     m = acc.get("meta") or {}
@@ -594,6 +603,11 @@ def consolidation_brief(acc: dict) -> dict:
     if org_ids:
         out["organization_id"] = (m.get("org") or {}).get("id")
         out["organization_ids"] = org_ids
+    out["support_tier"] = sz.get("support_tier")
+    out["support_tier_source"] = "--support" if sz.get("support_tier_set") else (sz.get("support_tier_source") or "default")
+    out["support_uplift"] = support_uplift_drivers(((cons.get("cost_by_deployment") or {}).get("rows")) or [], sz.get("support_tier"))
+    out["search_allocation"] = cons.get("search_allocation")
+    out["excluded_from_estimate"] = list(EXCLUDED_FROM_ESTIMATE)
     power = _search_power_brief(cons.get("search_power"))
     if power:
         out["search_power"] = power
@@ -669,6 +683,14 @@ def chat_lines(brief: dict) -> list[str]:
         head.append("Warning: " + ", ".join(warnings) + ". The quote is still produced.")
     if failed:
         head.append("Failed checks: " + ", ".join(failed))
+
+    uplift = brief.get("support_uplift")
+    if isinstance(uplift, dict) and uplift.get("drivers"):
+        n = len(uplift["drivers"])
+        head.append(
+            f"Support: {uplift.get('tier')} at {int(round(float(uplift.get('pct') or 0) * 100))}% is ${float(uplift.get('uplift_mo') or 0):,.0f}/mo "
+            f"of the ${float(uplift.get('gap_mo') or 0):,.0f}/mo that {n} deployment{'s' if n != 1 else ''} cost above ECH ({brief.get('support_tier_source')})."
+        )
 
     links = brief.get("links") or {}
     shown = [links.get("drive")] if links.get("drive") else []
@@ -922,7 +944,8 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     # different billing window.
     try:
         # Search traffic is read from the service proxy request logs for each region's own Search deployments,
-        # and ingest from the diagnostic bundles, so no workload is scaled by a store share.
+        # and ingest from the diagnostic bundles. A project that holds part of a region takes its store share of
+        # the regional rate (search_inputs.project_inputs); the allocation is recorded and reported.
         import search_inputs
 
         base, key = search_inputs.settings(env)

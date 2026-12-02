@@ -2202,7 +2202,7 @@ def support_uplift_drivers(rows: list[dict], tier: str | None) -> dict | None:
     """Priced deployments where serverless costs more than ECH and the support uplift is most of the gap.
 
     The uplift is a percentage on the whole estimator price, so a project's uplift is its price times
-    pct / (1 + pct). The ECH figure is the K360 billed cost, which has no support line added. None when
+    pct / (1 + pct). The ECH figure is the K360 billed cost, which has no support line: the plan is in the SKU rate. None when
     the tier carries no uplift or no deployment costs more on serverless.
     """
     key = str(tier or "Premium").strip().lower()
@@ -2255,9 +2255,9 @@ def _support_uplift_cover(acc: dict, c: dict) -> str:
         tier_note = "The tier is the sizing's default (Premium, priced as Enterprise): K360 gave no plan. --support sets it."
     body = (
         f"{len(d)} {'deployments cost' if len(d) != 1 else 'deployment costs'} more on serverless mainly because the estimator adds "
-        f"{esc(found['tier'])} support at {pct}% to the whole price; the ECH figure is the K360 billed cost with no support line. "
+        f"{esc(found['tier'])} support at {pct}% to the whole price. ECH capacity is billed by plan (every K360 capacity SKU is Cloud-&lt;plan&gt;_…) with no separate support line, so the ECH figure carries its plan inside the rate. "
         f"Support is {usd(found['uplift_mo'])} of the {usd(found['gap_mo'])}/mo these deployments cost above ECH. {named}. "
-        f"{tier_note} Confirm whether the ECH rate already includes support before presenting this as a platform cost difference."
+        f"{tier_note} Whether the plan premium inside the ECH rate is as large as the estimator's {pct}% is not established from billing, so treat this support share as the part of the gap to check before presenting it as a platform cost difference."
     )
     return callout(f"Why serverless costs more here: {found['tier']} support adds {pct}%", body, "warning")
 

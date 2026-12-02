@@ -1411,5 +1411,30 @@ class ChatContractTests(unittest.TestCase):
         self.assertEqual(self._lines()[0], "Serverless $250/mo")
 
 
+class SupportBriefTests(unittest.TestCase):
+    DRIVERS = {"tier": "Platinum", "pct": 0.10, "gap_mo": 22000.0, "uplift_mo": 4800.0, "drivers": [{"name": "x"}]}
+
+    def test_the_chat_names_the_support_share_when_it_drives_a_gap(self):
+        from run_consolidation import chat_lines
+        brief = {"savings": {"serverless_mo": 100}, "integrity": {"passed": True}, "method": {},
+                 "support_uplift": self.DRIVERS, "support_tier_source": "K360 plan"}
+        lines = chat_lines(brief)
+        self.assertTrue(any(line.startswith("Support: Platinum at 10% is $4,800/mo of the $22,000/mo") and "K360 plan" in line for line in lines))
+        self.assertLessEqual(len(lines), 6)
+        self.assertFalse(any(line.startswith("Support:") for line in chat_lines(dict(brief, support_uplift=None))))
+
+    def test_the_brief_carries_the_tier_the_allocation_and_the_exclusions(self):
+        from run_consolidation import consolidation_brief
+        acc = {"sizing": {"support_tier": "Platinum", "support_tier_source": "K360 plan"},
+               "consolidation": {"search_allocation": {"basis": "store_share", "regions": {}}}}
+        brief = consolidation_brief(acc)
+        self.assertEqual(brief["support_tier"], "Platinum")
+        self.assertEqual(brief["support_tier_source"], "K360 plan")
+        self.assertEqual(brief["search_allocation"]["basis"], "store_share")
+        self.assertIn("Private Link", brief["excluded_from_estimate"])
+        acc["sizing"]["support_tier_set"] = True
+        self.assertEqual(consolidation_brief(acc)["support_tier_source"], "--support")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -211,5 +211,24 @@ class MergedWorkloadShareTests(unittest.TestCase):
         self.assertGreater(search["idle_pct_hours_mo"], 50.0)          # 4 busy hours of 24 leaves most of the month idle
         total = search["peak"]["pct_hours_mo"] + search["nonpeak"]["pct_hours_mo"] + search["idle_pct_hours_mo"]
         self.assertAlmostEqual(total, 100.0, delta=1.0)
+class SearchAllocationTests(unittest.TestCase):
+    def test_a_region_with_two_search_deployments_reports_its_store_split(self):
+        a = acc()
+        a["workload"] = {"regions": {"us-central1": {"search": {"peak": {}}}, "europe-west1": {"search": {"peak": {}}}}}
+        out = si.search_allocation(a)
+        self.assertEqual(out["basis"], "store_share")
+        self.assertEqual(list(out["regions"]), ["us-central1"])  # the one-deployment region is exact
+        shares = {d["name"]: d["store_share_pct"] for d in out["regions"]["us-central1"]["deployments"]}
+        self.assertEqual(shares, {"s-us-1": 60.0, "s-us-2": 40.0})
+
+    def test_nothing_is_reported_without_a_measured_regional_workload_or_a_split(self):
+        a = acc()
+        self.assertIsNone(si.search_allocation(a))  # the K360 backup has no regional blocks
+        a["workload"] = {"regions": {"europe-west1": {"search": {"peak": {}}}}}
+        self.assertIsNone(si.search_allocation(a))
+
+
+
+
 if __name__ == "__main__":
     unittest.main()

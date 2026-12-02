@@ -44,7 +44,9 @@ The command prints `brief <path>`. That file is `<run_key>_consolidation_brief.j
 
 Quote only when `ingest_source` is `diagnostics`.
 
-Read from the brief: `savings`, `pricing_model`, `quotes`, `fleet`, `contract_rate`, `ech_scope`, `ml_eis_carryover`, `region_support`, `ech_recent_months`, `ech_recent_months_priced`, `estimate_months`, `draft`, `notes`, `limits`, `region_matches`, `per_cluster_plan`, `diagnostics_coverage`, `excluded_deployments`, `method`, `deployment_plan`, `metered_rates`, `estimators`, `links`, `integrity`, `search_power`.
+Read from the brief: `savings`, `pricing_model`, `quotes`, `fleet`, `contract_rate`, `ech_scope`, `ml_eis_carryover`, `region_support`, `ech_recent_months`, `ech_recent_months_priced`, `estimate_months`, `draft`, `notes`, `limits`, `region_matches`, `per_cluster_plan`, `diagnostics_coverage`, `excluded_deployments`, `method`, `deployment_plan`, `metered_rates`, `estimators`, `links`, `integrity`, `search_power`, `support_tier`, `support_tier_source`, `support_uplift`, `search_allocation`, `excluded_from_estimate`.
+
+State these beside the price when you summarise it: the support tier and where it came from, the support dollars when `support_uplift` is set, that a region's Search traffic is measured together and divided across its deployments by store share when `search_allocation` is set, and what `excluded_from_estimate` leaves out. ECH capacity is billed by plan (`Cloud-<plan>_…` SKUs, no separate support line), so ECH already carries its plan in the rate; whether that matches the estimator's support percentage is not established from billing.
 
 When the scope is unavailable, page 1 compares `ech_recent_months_priced` (`comparison`, `comparison_basis`, `stable`), not the whole-org `ech_recent_months`. `draft` true means the run is not verified.
 

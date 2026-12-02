@@ -38,6 +38,7 @@ from consolidation_regional import (
     _replicate_by_region, _sync_plan_to_quote, recent_ech_months, recent_ech_months_priced,
 )
 from consolidation_eis import _apply_search_eis, _search_eis, ml_node_ecu
+import search_inputs
 from cost_table import cost_by_deployment, one_to_one_estimates
 from consolidation_headline import apply_one_to_one, apply_peak_month, ceiling_basis, headline_facts
 from serverless_regions import SERVERLESS_REGIONS_READ, SERVERLESS_REGIONS_URL, region_table_age_days, region_table_is_stale
@@ -853,6 +854,23 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
                 "severity": "medium",
             })
 
+    # A region's Search traffic is measured for its deployments together. In the one-project-per-deployment
+    # price each deployment's sheet takes its store share of that rate, so say so beside the quote.
+    search_allocation = search_inputs.search_allocation(acc)
+    if search_allocation and pricing_model["model"] == "1to1":
+        limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
+        if not any(row.get("code") == "search_allocated_by_store_share" for row in limits):
+            names = ", ".join(sorted(search_allocation["regions"]))
+            limits.append({
+                "code": "search_allocated_by_store_share",
+                "detail": (
+                    f"Search traffic is measured for each region's deployments together ({names}), then divided across them by "
+                    "share of Search store. The regional total is measured. A deployment's own Search price is an allocation: a "
+                    "busy small deployment is under-priced and a quiet large one over-priced."
+                ),
+                "severity": "medium",
+            })
+
     # ---- per-deployment standalone pricing + fragmentation
     sol_deps = (acc.get("solutions") or {}).get("by_deployment") or []
     per: list[dict] = []
@@ -1027,6 +1045,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "deployment_plan_floor": int((sz.get("deployment_plan") or {}).get("floor") or 1),
         "per_cluster_plan": per_cluster_plan(sz, acc, infra) if sz.get("deployment_plan") and not (sz.get("deployment_plan") or {}).get("error") else None,
         "search_power": _search_power(sz, by_solution, acc),
+        "search_allocation": search_allocation,
         "fragmentation": fragmentation,
         "by_deployment_basis": "daily_deployment_billing" if (scope or {}).get("status") == "complete" else "lookback_at_window_pace",
         "architecture": architecture,

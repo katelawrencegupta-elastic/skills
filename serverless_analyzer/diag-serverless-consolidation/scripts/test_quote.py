@@ -1374,5 +1374,15 @@ class BillingWindowSymmetryTests(unittest.TestCase):
         self.assertFalse(row["passed"])
 
 
+class SupportCalloutWordingTests(unittest.TestCase):
+    def test_the_callout_says_ech_carries_its_plan_in_the_rate(self):
+        from render_pdf import _support_uplift_cover
+        rows = SupportUpliftCoverTests.ROWS
+        out = _support_uplift_cover({"sizing": {"support_tier": "Platinum"}}, {"cost_by_deployment": {"rows": rows}})
+        self.assertIn("carries its plan inside the rate", out)
+        self.assertIn("is not established from billing", out)
+        self.assertNotIn("with no support line. Support is", out)
+
+
 if __name__ == "__main__":
     unittest.main()
