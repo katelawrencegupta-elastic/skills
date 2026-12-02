@@ -67,6 +67,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def is_gateway_timeout(code: int, body: bytes) -> bool:
+    """408 and 504 are timeouts. So is a 502 "backend closed connection": the gateway in front of Kibana
+    drops the upstream connection after about 120 s, and a retry of the same span waits out the same 120 s.
+    Any other 502 is a blip and is retried."""
+    return code in (408, 504) or (code == 502 and b"backend closed connection" in body)
+
+
 def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
     """One ES|QL call through Kibana's internal search route. Returns the raw response."""
     req = urllib.request.Request(
@@ -80,8 +87,9 @@ def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) 
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
             return raw_response(json.load(resp))
     except urllib.error.HTTPError as exc:
-        kind = ProxyTimeout if exc.code in (408, 504) else RuntimeError
-        raise kind(f"proxy logs HTTP {exc.code}: {exc.read(300)!r}") from exc
+        body = exc.read(300)
+        kind = ProxyTimeout if is_gateway_timeout(exc.code, body) else RuntimeError
+        raise kind(f"proxy logs HTTP {exc.code}: {body!r}") from exc
     except (socket.timeout, TimeoutError) as exc:
         raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
     except urllib.error.URLError as exc:

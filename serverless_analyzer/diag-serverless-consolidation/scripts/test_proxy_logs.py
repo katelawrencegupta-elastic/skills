@@ -311,6 +311,27 @@ class TimeoutAndCacheTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)   # one 24 h call, then two 12 h calls: no retry of the 24 h span
         self.assertEqual(len(rows), 2)
 
+    def test_a_502_backend_closed_connection_is_a_timeout_but_other_502s_are_not(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        def raises(code, body):
+            err = urllib.error.HTTPError("https://x", code, "err", {}, io.BytesIO(body))
+            opener = mock.Mock()
+            opener.open.side_effect = err
+            with mock.patch.object(pl.urllib.request, "build_opener", return_value=opener):
+                pl.run_esql("https://x", "k", "FROM a")
+
+        closed = b'{"ok":false,"message":"backend closed connection"}\n'
+        with self.assertRaises(pl.ProxyTimeout):
+            raises(502, closed)
+        with self.assertRaises(pl.ProxyTimeout):
+            raises(504, b"")
+        with self.assertRaises(RuntimeError) as ctx:
+            raises(502, b'{"ok":false,"message":"bad gateway"}')
+        self.assertNotIsInstance(ctx.exception, pl.ProxyTimeout)
+
     def test_other_failures_are_still_retried_before_halving(self):
         calls = []
 
