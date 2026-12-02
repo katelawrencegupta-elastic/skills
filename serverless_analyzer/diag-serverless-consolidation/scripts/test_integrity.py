@@ -91,6 +91,59 @@ class SearchRegionsQuotedWeightTests(unittest.TestCase):
         self.assertTrue(row["warning"])
 
 
+class ExcludedChargesTests(unittest.TestCase):
+    """The serverless estimate leaves some charges out, and the ECH bill carries them. Say so beside the headline."""
+
+    NAMES = ("data transfer out", "cross-project search", "Private Link")
+
+    def built(self):
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        acc["consolidation"] = build_consolidation(acc, None)
+        return acc
+
+    def test_one_list_names_what_the_estimate_leaves_out(self):
+        from constants import EXCLUDED_FROM_ESTIMATE
+        self.assertEqual(tuple(EXCLUDED_FROM_ESTIMATE), self.NAMES)
+        from run_consolidation import consolidation_brief
+        self.assertEqual(tuple(consolidation_brief(self.built())["excluded_from_estimate"]), self.NAMES)
+
+    def test_a_priced_quote_carries_the_limit_once_with_every_name(self):
+        acc = self.built()
+        limits = [row for row in acc["sizing"]["diagnostics"]["estimation_limits"] if row.get("code") == "charges_not_in_estimate"]
+        self.assertEqual(len(limits), 1)
+        self.assertEqual(limits[0]["severity"], "medium")
+        for name in self.NAMES:
+            self.assertIn(name, limits[0]["detail"])
+        self.assertIn("ECH", limits[0]["detail"])
+        from consolidation import note_excluded_charges
+        sz = acc["sizing"]
+        self.assertFalse(note_excluded_charges(sz, priced=True))         # already there: not added twice
+        self.assertEqual(len([r for r in sz["diagnostics"]["estimation_limits"] if r.get("code") == "charges_not_in_estimate"]), 1)
+
+    def test_a_quote_with_no_price_has_nothing_to_qualify(self):
+        from consolidation import note_excluded_charges
+        sz = {}
+        self.assertFalse(note_excluded_charges(sz, priced=False))
+        self.assertEqual((sz.get("diagnostics") or {}).get("estimation_limits") or [], [])
+
+    def test_the_consolidation_records_the_list_for_the_renderer(self):
+        self.assertEqual(tuple(self.built()["consolidation"]["excluded_from_estimate"]), self.NAMES)
+
+    def test_the_cover_says_so_between_the_headline_and_the_next_page(self):
+        html = render_consolidation_html(self.built())
+        start = html.index("<div class='cover")
+        end = html.index("<section class='sec newpage'>", start)
+        cover = html[start:end]
+        self.assertIn("Not in the serverless estimate", cover)
+        for name in self.NAMES:
+            self.assertIn(name, cover)
+
+    def test_a_report_with_no_list_shows_no_callout(self):
+        acc = self.built()
+        acc["consolidation"].pop("excluded_from_estimate")
+        self.assertNotIn("Not in the serverless estimate", render_consolidation_html(acc))
+
+
 class FailedIntegrityIsDraftTests(unittest.TestCase):
     """A quote that fails its own checks is not verified. It carries the DRAFT stamp the way a dirty tree does."""
 

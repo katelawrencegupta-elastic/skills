@@ -6,6 +6,13 @@ One copy of each figure. A local copy in another module will drift.
 DAYS_PER_MONTH = 30.416
 HOURS_PER_MONTH = 730
 ESTIMATE_MONTHS = 12
+# Charges the ECH bill carries and the serverless estimate does not price. Named in the brief, on the cover and in the
+# `charges_not_in_estimate` limit, so they are never left to the reader to infer.
+EXCLUDED_FROM_ESTIMATE = (
+    "data transfer out",
+    "cross-project search",
+    "Private Link",
+)
 SECURITY_EXPANSION = 1.66
 O11Y_METER_FACTOR = 1.595
 RATE_WINDOW_MAX_SHARE = 0.25

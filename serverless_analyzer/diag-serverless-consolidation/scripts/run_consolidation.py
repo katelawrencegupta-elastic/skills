@@ -50,7 +50,7 @@ from run_account_analysis import (  # noqa: E402
 )
 
 
-from constants import DIAGNOSTIC_STALE_DAYS, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
+from constants import DIAGNOSTIC_STALE_DAYS, EXCLUDED_FROM_ESTIMATE, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
 
 
 def _run(cmd: list[str]) -> None:
@@ -522,13 +522,8 @@ def _region_matches(estimators: dict) -> list[dict]:
     return rows
 
 
-# Charges the ECH bill carries that the serverless estimate does not price. Named in every brief so a summary
-# cannot state the number without them.
-EXCLUDED_FROM_ESTIMATE = (
-    "data transfer out",
-    "cross-project search",
-    "Private Link",
-)
+# EXCLUDED_FROM_ESTIMATE (constants.py) names the charges the ECH bill carries and the serverless estimate does not
+# price. Every brief carries it so a summary cannot state the number without them.
 
 
 def draft_reasons_of(meta: dict | None, consolidation: dict | None) -> list[str]:

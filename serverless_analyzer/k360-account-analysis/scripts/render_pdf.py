@@ -2241,6 +2241,18 @@ def support_uplift_drivers(rows: list[dict], tier: str | None, ech_plan: str | N
             "step_up_mo": None if step is None else sum(d["step_up_mo"] for d in drivers)}
 
 
+def _excluded_charges_cover(c: dict) -> str:
+    """Cover callout beside the headline: what the ECH bill carries and the serverless estimate does not price."""
+    names = [str(n) for n in ((c or {}).get("excluded_from_estimate") or []) if n]
+    if not names:
+        return ""
+    return callout(
+        "Not in the serverless estimate",
+        f"{esc(', '.join(names))}. The ECH figure is the K360 cost field and carries data transfer, so the comparison leans slightly toward serverless.",
+        "info",
+    )
+
+
 def _support_uplift_cover(acc: dict, c: dict) -> str:
     """Cover callout: why a deployment costs more on serverless when the support uplift explains most of it.
 
@@ -4700,6 +4712,7 @@ def render_consolidation_html(acc: dict) -> str:
         B.append(f"<div class='stats' style='grid-template-columns:repeat({len(cover_stats)},1fr)'>{''.join(cover_stats)}</div>")
     B.append(_confidence_cover(integrity))
     B.append(_support_uplift_cover(acc, c))
+    B.append(_excluded_charges_cover(c))
     rate_label = ""
     if cover_rate is not None and cr.get("implied_usd_per_ecu") is not None:
         rate_label = caption(f"Contract rate ${cr.get('implied_usd_per_ecu')} per ECU")

@@ -25,7 +25,7 @@ from quote_checks import (
     observability_echo_gate,
 )
 
-from constants import DAYS_PER_MONTH
+from constants import DAYS_PER_MONTH, EXCLUDED_FROM_ESTIMATE
 from diag_inputs import written_month
 from consolidation_scope import (
     FIXED_TIERS, O11Y_METER_FACTOR, PRICING_SOURCE, RETENTION_SCENARIOS, TAIL_SHARE_PCT, TOP_N,
@@ -260,6 +260,29 @@ def _quote_lines(by_solution: dict, sz: dict) -> list[dict]:
                 line["monthly_unrounded"] = float(line["monthly"])
                 line["annual_year1"] = line["annual_steady_state"] = round(float(line["monthly"]) * 12, 2)
     return quotes
+
+
+def note_excluded_charges(sz: dict, *, priced: bool) -> bool:
+    """Record `charges_not_in_estimate` on a priced quote, once. True when it was added.
+
+    The ECH figure is the K360 cost field, which carries data transfer. The serverless estimate prices none of
+    what `EXCLUDED_FROM_ESTIMATE` names, so those ECH charges are compared against no serverless price.
+    """
+    if not priced:
+        return False
+    limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
+    if any(row.get("code") == "charges_not_in_estimate" for row in limits):
+        return False
+    limits.append({
+        "code": "charges_not_in_estimate",
+        "detail": (
+            f"The serverless estimate does not price {', '.join(EXCLUDED_FROM_ESTIMATE)}. The ECH figure is the K360 cost "
+            "field, which carries data transfer, so those ECH charges are compared against no serverless price. That leans "
+            "toward serverless looking cheaper. It is small for most fleets and can be large for a data-heavy one."
+        ),
+        "severity": "medium",
+    })
+    return True
 
 
 def _sensitivity(acc: dict, sz: dict, by_solution: dict, dom: dict, dominant: str, con: dict,
@@ -863,6 +886,8 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
                 "severity": "medium",
             })
 
+    note_excluded_charges(sz, priced=savings.get("serverless_mo") is not None)
+
     # A region's Search traffic is measured for its deployments together. In the one-project-per-deployment
     # price each deployment's sheet takes its store share of that rate, so say so beside the quote.
     search_allocation = search_inputs.search_allocation(acc)
@@ -1034,6 +1059,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "ech_recent_months": recent_ech_months(acc),
         "ech_recent_months_priced": priced_months,
         "estimate_months": written_month(acc.get("meta")),
+        "excluded_from_estimate": list(EXCLUDED_FROM_ESTIMATE),
         "retention_days": (acc.get("meta") or {}).get("retention_days"),
         "retention_index_days": (acc.get("meta") or {}).get("retention_index_days"),
         "retention_index_count": (acc.get("meta") or {}).get("retention_index_count"),
