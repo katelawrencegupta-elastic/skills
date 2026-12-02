@@ -70,6 +70,81 @@ class RegionRowTests(unittest.TestCase):
             si.ingest_from_diagnostics({"daily_raw_gb": 0.0, "store_bytes": 0, "docs_count": 0})
 
 
+def counter_acc(*deps):
+    """One us-central1 Search region from (daily_raw_gb, store_bytes, docs_count, bulk_counter_bytes, indexed_docs) rows."""
+    ids = [A, B, C]
+    return {
+        "cloud": {"by_deployment": [{"name": f"s{i}", "region": "us-central1"} for i in range(len(deps))]},
+        "solutions": {"by_deployment": [
+            {"name": f"s{i}", "solution": "search", "deployment_id": ids[i], "daily_raw_gb": gb, "store_bytes": store,
+             "docs_count": docs, "bulk_counter_bytes": cbytes, "indexed_docs": cdocs}
+            for i, (gb, store, docs, cbytes, cdocs) in enumerate(deps)
+        ]},
+    }
+
+
+class AverageDocumentUnitTests(unittest.TestCase):
+    """docs/s is a rate in the bulk stream, so the average document must come from the same side of compression."""
+
+    def ingest(self, *deps):
+        return si.ingest_from_diagnostics(si.search_region_rows(counter_acc(*deps))["us-central1"])
+
+    def test_the_average_document_is_bulk_bytes_per_indexed_document(self):
+        # Stored: 2,000 bytes a document after compression. Bulk: 500 bytes an indexed document as it arrived.
+        ing = self.ingest((1.0, 600_000_000, 300_000, 1_000_000, 2_000))
+        self.assertEqual(ing["avg_doc_bytes"], 500.0)
+        self.assertEqual(ing["avg_doc_basis"], "bulk_counter")
+        self.assertAlmostEqual(ing["docs_per_sec"] * ing["avg_doc_bytes"], ing["bytes_per_sec"], places=1)
+        self.assertAlmostEqual(ing["docs_per_sec"], (1e9 / 86400) / 500.0, places=4)
+
+    def test_the_region_ratio_is_a_ratio_of_sums_not_a_mean_of_ratios(self):
+        ing = self.ingest(
+            (0.5, 100, 10, 1_000_000, 1_000),     # 1,000 bytes a document
+            (0.5, 100, 10, 1_000_000, 4_000),     # 250 bytes a document
+        )
+        self.assertEqual(ing["avg_doc_bytes"], 400.0)   # 2,000,000 / 5,000
+
+    def test_counters_need_no_stored_documents(self):
+        ing = self.ingest((1.0, 0, 0, 1_000_000, 2_000))
+        self.assertEqual(ing["avg_doc_basis"], "bulk_counter")
+
+    def test_bundles_parsed_before_the_counters_fall_back_to_stored_size(self):
+        ing = self.ingest((1.0, 600_000_000, 300_000, 0, 0))
+        self.assertEqual(ing["avg_doc_bytes"], 2000.0)
+        self.assertEqual(ing["avg_doc_basis"], "stored_size")
+
+    def test_one_deployment_without_counters_makes_the_region_fall_back(self):
+        ing = self.ingest(
+            (0.5, 500_000_000, 250_000, 1_000_000, 2_000),
+            (0.5, 500_000_000, 250_000, 0, 0),            # took bulk writes and has no counters: an older parse
+        )
+        self.assertEqual(ing["avg_doc_basis"], "stored_size")
+
+    def test_an_idle_deployment_does_not_count_against_the_counters(self):
+        ing = self.ingest(
+            (1.0, 600_000_000, 300_000, 1_000_000, 2_000),
+            (0.0, 100, 10, 0, 0),                          # no bulk, so no counters to expect
+        )
+        self.assertEqual(ing["avg_doc_basis"], "bulk_counter")
+
+    def test_the_workload_limit_names_each_region_on_the_stored_size(self):
+        acc2 = counter_acc((1.0, 600_000_000, 300_000, 0, 0))
+        block = {"regions": {"us-central1": {"ingest": self.ingest((1.0, 600_000_000, 300_000, 0, 0))},
+                             "eu": {"ingest": self.ingest((1.0, 600_000_000, 300_000, 1_000_000, 2_000))}}}
+        limits = si.ingest_basis_limits(block)
+        self.assertEqual([region for region, _detail in limits], ["us-central1"])
+        self.assertIn("stored", limits[0][1])
+        self.assertIsNotNone(acc2)
+
+    def test_the_org_wide_block_is_counter_based_only_when_every_region_is(self):
+        both = si.regional_workloads(counter_acc((1.0, 600_000_000, 300_000, 1_000_000, 2_000)), "http://x", "k", run=fake_run,
+                                     now=datetime(2026, 11, 23, 9, tzinfo=timezone.utc))
+        self.assertEqual(both["ingest"]["avg_doc_basis"], "bulk_counter")
+        old = si.regional_workloads(counter_acc((1.0, 600_000_000, 300_000, 0, 0)), "http://x", "k", run=fake_run,
+                                    now=datetime(2026, 11, 23, 9, tzinfo=timezone.utc))
+        self.assertEqual(old["ingest"]["avg_doc_basis"], "stored_size")
+
+
 class WorkloadTests(unittest.TestCase):
     now = datetime(2026, 11, 23, 9, tzinfo=timezone.utc)
 

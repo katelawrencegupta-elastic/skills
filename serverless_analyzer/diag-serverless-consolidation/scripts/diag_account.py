@@ -376,6 +376,8 @@ def apply_diagnostics(
             dep["deployment_id"] = hit.get("id")
             dep["store_bytes"] = int(hit.get("store_bytes") or 0)
             dep["docs_count"] = int(hit.get("docs_count") or 0)
+            dep["bulk_counter_bytes"] = int(hit.get("bulk_counter_bytes") or 0)
+            dep["indexed_docs"] = int(hit.get("indexed_docs") or 0)
             dep.pop("compression_ratio", None)
             dep.pop("compressioncalc_accounted_for", None)
             snapshot_gb += float(hit.get("snapshot_gb") or 0)

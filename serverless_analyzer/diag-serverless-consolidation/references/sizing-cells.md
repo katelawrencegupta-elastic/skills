@@ -72,7 +72,7 @@ The default. A copy of the Search template is filled on tab `Estimator`, column 
 | C19, C20, C21, C22 | Peak QPS, complexity, share of the 730-hour month, minimum VCU (0) |
 | C24, C25, C26, C27 | The same for non-peak |
 | C30 | Idle minimum VCU (0) |
-| C33, C34, C35 | Ingest docs/s, average document bytes, active hours |
+| C33, C34, C35 | Ingest docs/s, average document bytes, active hours. The average document is bulk bytes per indexed document, so docs/s × bytes recovers the measured bulk rate; `ingest.avg_doc_basis` says whether it came from the bundles' counters (`bulk_counter`) or the stored size (`stored_size`) |
 | C37, C40:C45, C48 | Data out, cross-project search, fast refresh: all off (0, 0, No) |
 
 Every input is written, zeros included, so no template default survives. Read-back: C53 must say `Yes` (a region the sheet cannot price is rejected). Columns F, G and H are on-demand, performant and high availability; rows 103 to 110 are search, ingest, retained data, data out, CPS, subtotal, support and total per month, and 89, 96 and 98 are peak VCU, idle VCU and VCU-hours. The quote is G110. `annual_year1` is G110 × 12.

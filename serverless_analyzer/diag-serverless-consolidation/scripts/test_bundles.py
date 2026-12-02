@@ -479,6 +479,54 @@ class SeriesRateTests(unittest.TestCase):
         self.assertEqual(ingest_kind("orders-000007"), "logs")
 
 
+class BulkCounterTests(unittest.TestCase):
+    """The bulk bytes and the indexed documents of the same indices, for Search's average document."""
+
+    CAPTURED = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    DAY = 86_400_000
+
+    def bundle(self, tmp: Path, indices: dict) -> Path:
+        """indices: name -> dict(store, bulk, docs, indexed)."""
+        now = int(self.CAPTURED.timestamp() * 1000)
+        def primaries(spec):
+            body = {"store": {"size_in_bytes": spec["store"]}, "bulk": {"total_size_in_bytes": spec.get("bulk", 0)},
+                    "docs": {"count": spec.get("docs", 0)}}
+            if "indexed" in spec:
+                body["indexing"] = {"index_total": spec["indexed"]}
+            return {"primaries": body}
+        stats = {"indices": {n: primaries(spec) for n, spec in indices.items()}}
+        state = {"metadata": {"indices": {n: {"settings": {"index": {"creation_date": str(now - 10 * self.DAY)}}} for n in indices}}}
+        path = tmp / "a__1.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("diag/indices_stats.json", json.dumps(stats))
+            z.writestr("diag/cluster_state.json", json.dumps(state))
+            z.writestr("diag/nodes_stats.json", json.dumps({"nodes": {"n1": {"timestamp": now, "jvm": {"uptime_in_millis": 30 * self.DAY}, "indices": {"bulk": {"total_size_in_bytes": 1}}}}}))
+            z.writestr("diag/commercial/ilm_explain.json", json.dumps({"indices": {}}))
+            z.writestr("diag/commercial/ilm_policies.json", json.dumps({}))
+        return path
+
+    def test_the_counters_cover_user_indices_that_took_bulk_and_were_counted(self):
+        from admin_diags import analyze_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.bundle(Path(tmp), {
+                "a": dict(store=1_000_000_000, bulk=400_000_000, docs=1_000_000, indexed=2_000_000),
+                "b": dict(store=1_000_000_000, bulk=600_000_000, docs=1_000_000, indexed=3_000_000),
+                ".kibana_1": dict(store=100_000_000, bulk=500_000_000, docs=10, indexed=5_000_000),   # system index
+                "idle": dict(store=1_000_000_000, bulk=0, docs=1_000_000, indexed=7_000_000),          # took no bulk
+                "uncounted": dict(store=1_000_000_000, bulk=300_000_000, docs=1_000_000),              # no indexing block
+            })
+            row = analyze_bundle(path, captured=self.CAPTURED)
+        self.assertEqual(row["bulk_counter_bytes"], 1_000_000_000)
+        self.assertEqual(row["indexed_docs"], 5_000_000)
+
+    def test_no_counters_is_zero_not_missing(self):
+        from admin_diags import analyze_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.bundle(Path(tmp), {"a": dict(store=1_000_000_000, bulk=400_000_000, docs=1_000_000)})
+            row = analyze_bundle(path, captured=self.CAPTURED)
+        self.assertEqual((row["bulk_counter_bytes"], row["indexed_docs"]), (0, 0))
+
+
 class RetentionAndRestartTests(unittest.TestCase):
     """Store with no delete policy is priced at 30 days. A restarted shard is flagged, not corrected."""
 

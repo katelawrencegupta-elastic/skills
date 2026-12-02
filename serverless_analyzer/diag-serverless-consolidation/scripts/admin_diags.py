@@ -903,6 +903,8 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
     index_age_bytes = 0.0     # sum of age * store, so a larger index carries more of the written month
     index_count = 0
     docs_total = 0.0          # primary documents in the same indices the local store counts
+    counter_bytes = 0         # bulk payload bytes and indexed documents of the same indices: both are lifetime
+    counter_docs = 0          # counters, so their ratio is the average document as it arrived, before compression
     for ix, body in stats.items():
         store = ((body.get("primaries") or {}).get("store") or {})
         measured = quoted_index_bytes(ix, store, mounted=ix in mounted)
@@ -915,6 +917,13 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
             continue
         local += nbytes
         docs_total += float(((body.get("primaries") or {}).get("docs") or {}).get("count") or 0)
+        if _user_index(ix):
+            prim = body.get("primaries") or {}
+            took_bytes = int(((prim.get("bulk") or {}).get("total_size_in_bytes")) or 0)
+            took_docs = int(((prim.get("indexing") or {}).get("index_total")) or 0)
+            if took_bytes > 0 and took_docs > 0:
+                counter_bytes += took_bytes
+                counter_docs += took_docs
         info = explain.get(ix) or {}
         age = delete_age.get(info.get("policy")) if info.get("managed") else None
         if age is None:
@@ -999,6 +1008,10 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
         # Local primary store bytes and primary documents, for the average document size of Search ingest.
         "store_bytes": int(local),
         "docs_count": int(docs_total),
+        # Bulk bytes and indexed documents over the indices that took bulk writes. Search's average document is
+        # their ratio. 0 and 0 when the bundle carries no indexing counter.
+        "bulk_counter_bytes": counter_bytes,
+        "indexed_docs": counter_docs,
         "dataset_gb": round((dataset + snapshot) / 1e9, 2),
         "snapshot_gb": round(((dataset - local) + snapshot) / 1e9, 2),
         # logs + metrics + traces is bulk_gb_day. k8s_logs is the part of logs from Kubernetes.

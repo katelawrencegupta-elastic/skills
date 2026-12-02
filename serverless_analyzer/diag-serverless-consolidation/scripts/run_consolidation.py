@@ -964,6 +964,8 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         (diag.get("sizing") or {}).get("consolidated", {}).setdefault("search", {})["workload"] = diag["workload"]
         for region, why in (fetched.get("errors") or {}).items():
             note_limit(diag, "search_proxy_workload_missing", f"Search in {region} was left unquoted: {why}")
+        for region, detail in search_inputs.ingest_basis_limits(fetched):
+            note_limit(diag, "search_docs_rate_from_stored_size", detail, severity="medium")
         for region, block in (fetched.get("regions") or {}).items():
             if (block.get("ingest") or {}).get("ingest_unmeasured"):
                 note_limit(

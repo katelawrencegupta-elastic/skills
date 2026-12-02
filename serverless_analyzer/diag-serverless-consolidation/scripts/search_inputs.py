@@ -41,37 +41,76 @@ def search_region_rows(acc: dict) -> dict[str, dict]:
         if (dep.get("solution") or "search") != "search" or not dep.get("deployment_id"):
             continue
         region = region_by_name.get(dep.get("name")) or "unknown region"
-        row = rows.setdefault(region, {"names": [], "ids": [], "daily_raw_gb": 0.0, "store_bytes": 0, "docs_count": 0})
+        row = rows.setdefault(region, {
+            "names": [], "ids": [], "daily_raw_gb": 0.0, "store_bytes": 0, "docs_count": 0,
+            "bulk_counter_bytes": 0, "indexed_docs": 0, "counters_complete": True,
+        })
         row["names"].append(dep["name"])
         row["ids"].append(str(dep["deployment_id"]).lower())
         row["daily_raw_gb"] += float(dep.get("daily_raw_gb") or 0)
         row["store_bytes"] += int(dep.get("store_bytes") or 0)
         row["docs_count"] += int(dep.get("docs_count") or 0)
+        row["bulk_counter_bytes"] += int(dep.get("bulk_counter_bytes") or 0)
+        row["indexed_docs"] += int(dep.get("indexed_docs") or 0)
+        # A deployment that took bulk writes and carries no counters was parsed before they existed. The region's
+        # ratio would then be a ratio over only some of its bulk, so the whole region falls back.
+        if float(dep.get("daily_raw_gb") or 0) > 0 and int(dep.get("indexed_docs") or 0) <= 0:
+            row["counters_complete"] = False
     return rows
 
 
 def ingest_from_diagnostics(row: dict) -> dict:
     """docs/s, average document bytes and active hours from a region's bundles.
 
-    With no measured bulk rate the average document still comes from local store over documents, and
-    docs/s is the NO_BULK_DOCS_PER_SEC floor with `ingest_unmeasured` set. Without store and documents
-    there is nothing to size a document from, and that is refused.
+    docs/s is the measured bulk rate over the average document, so the two have to be the same quantity. The
+    bulk rate is bulk payload bytes as they arrived. The average document is therefore the same payload over the
+    documents it carried: `bulk_counter_bytes` over `indexed_docs`, two lifetime counters of the same indices
+    (`avg_doc_basis` `bulk_counter`). Store over documents is a compressed size and is not that quantity: it
+    stands in only when a region's bundles carry no counters (`avg_doc_basis` `stored_size`), and the run then
+    records `search_docs_rate_from_stored_size`.
+
+    With no measured bulk rate docs/s is the NO_BULK_DOCS_PER_SEC floor with `ingest_unmeasured` set. With neither
+    counters nor store and documents there is nothing to size a document from, and that is refused.
     """
-    if row["docs_count"] <= 0 or row["store_bytes"] <= 0:
+    counters = (
+        row.get("counters_complete", True)
+        and float(row.get("indexed_docs") or 0) > 0
+        and float(row.get("bulk_counter_bytes") or 0) > 0
+    )
+    if counters:
+        avg_doc = float(row["bulk_counter_bytes"]) / float(row["indexed_docs"])
+    elif row.get("docs_count", 0) > 0 and row.get("store_bytes", 0) > 0:
+        avg_doc = row["store_bytes"] / row["docs_count"]
+    else:
         raise ValueError("the diagnostics show no documents to size an average document from")
-    avg_doc = row["store_bytes"] / row["docs_count"]
     bytes_per_sec = row["daily_raw_gb"] * BYTES_PER_GB / SECONDS_PER_DAY
     unmeasured = bytes_per_sec <= 0
     docs_per_sec = NO_BULK_DOCS_PER_SEC if unmeasured else bytes_per_sec / avg_doc
     out = {
         "docs_per_sec": docs_per_sec,
         "avg_doc_bytes": round(avg_doc, 1),
+        "avg_doc_basis": "bulk_counter" if counters else "stored_size",
         "active_hours_mo": ACTIVE_HOURS,
         "bytes_per_sec": round(docs_per_sec * avg_doc if unmeasured else bytes_per_sec, 1),
         "source": NO_BULK_SOURCE if unmeasured else "diagnostics",
     }
     if unmeasured:
         out["ingest_unmeasured"] = True
+    return out
+
+
+def ingest_basis_limits(workload: dict | None) -> list[tuple[str, str]]:
+    """(region, detail) for each region whose average document is the stored size, not the bulk payload."""
+    out = []
+    for region, block in sorted(((workload or {}).get("regions") or {}).items()):
+        ingest = (block or {}).get("ingest") or {}
+        if ingest.get("avg_doc_basis") == "stored_size" and not ingest.get("ingest_unmeasured"):
+            out.append((region, (
+                f"Search in {region}: its bundles carry no indexing counter, so the average document is the stored size "
+                "(compressed, on disk) and not the bulk payload. docs/s divides the uncompressed bulk rate by it, so it is "
+                "biased by the index's compression ratio. Bytes per second are unaffected; only what the estimator "
+                "prices per document is. Pull fresh bundles to measure it."
+            )))
     return out
 
 
@@ -144,6 +183,7 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
     out.update({
         "search": {"peak": peak, "nonpeak": nonpeak, "idle_pct_hours_mo": idle},
         "ingest": {"docs_per_sec": dps, "avg_doc_bytes": round(bps / dps, 1), "active_hours_mo": ACTIVE_HOURS, "source": "diagnostics",
+                   "avg_doc_basis": "bulk_counter" if all(b["ingest"].get("avg_doc_basis") == "bulk_counter" for b in good) else "stored_size",
                    **({"ingest_unmeasured": True} if any(b["ingest"].get("ingest_unmeasured") for b in good) else {})},
         "window_days": first["window_days"], "window_start": first["window_start"], "window_end": first["window_end"],
         "quote_window_telemetry": _telemetry("complete", first),
