@@ -1058,6 +1058,17 @@ class CostByDeploymentTests(unittest.TestCase):
         from cost_table import cost_by_deployment
         self.assertIsNone(cost_by_deployment({}, savings={}, scope={"status": "unavailable"}, per_cluster_plan=None, ml_read=None))
 
+    def test_the_page_says_search_is_allocated_only_when_it_is(self):
+        from render_pdf import cost_table_section
+        t = self.build()
+        sv = {"ech_list_mo": 500.0, "serverless_mo": 900.0}
+        plain = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": sv}})
+        self.assertNotIn("divided across them by share of Search store", plain)
+        alloc = {"regions": {"r": {"deployments": [{"name": "s-1"}, {"name": "s-2"}]}}}
+        html = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": sv, "search_allocation": alloc}})
+        self.assertIn("divided across them by share of Search store", html)
+        self.assertIn("s-1, s-2", html)
+
     def test_the_page_lists_every_deployment_and_its_totals(self):
         from render_pdf import cost_table_section
         t = self.build()

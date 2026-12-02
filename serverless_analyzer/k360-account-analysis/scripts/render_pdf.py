@@ -4028,6 +4028,14 @@ def cost_table_section(acc: dict, tail: list[str] | None = None) -> str:
         "Reduction is the deployment's ECH bill in that month minus its serverless 1:1 total. A negative figure means its project costs more than it bills on ECH today. "
         "A project's minimum capacity can make a small deployment cost more as its own project.",
     ]
+    alloc = (c.get("search_allocation") or {}).get("regions") or {}
+    if alloc:
+        names = sorted({str(d.get("name")) for r in alloc.values() for d in r.get("deployments") or [] if d.get("name")})
+        shown = ", ".join(esc(n) for n in names[:6]) + ("" if len(names) <= 6 else f" and {len(names) - 6} more")
+        notes.append(
+            "Search traffic is measured for each region's Search deployments together, then divided across them by share of Search store. "
+            f"The Search project price of {shown} rests on that split: the regional total is measured, the deployment's own figure is an allocation."
+        )
     if unallocated_ml:
         notes.append(
             f"ML capacity for deployments not compared is {usd(unallocated_ml)}/mo. Those deployments are decommissioned, "
