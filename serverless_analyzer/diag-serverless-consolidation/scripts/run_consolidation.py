@@ -86,8 +86,13 @@ def fetch_with_budget(fetch, budget_s: float = QUOTE_TELEMETRY_BUDGET_S, attempt
                 box["error"] = exc
 
         worker = threading.Thread(target=_run, daemon=True)
+        print(f"NOTE: telemetry fetch attempt {attempt} of {attempts} started (limit {int(budget_s)}s)", file=sys.stderr, flush=True)
+        began = time.monotonic()
         worker.start()
         worker.join(budget_s)
+        print(f"NOTE: telemetry fetch attempt {attempt} ended after {time.monotonic() - began:.0f}s "
+              f"({'still running, abandoned' if worker.is_alive() else 'failed' if 'error' in box else 'ok'})",
+              file=sys.stderr, flush=True)
         if worker.is_alive():
             last = TimeoutError(f"quote-window telemetry fetch exceeded {int(budget_s)}s (attempt {attempt} of {attempts})")
         elif "error" in box:
@@ -147,7 +152,9 @@ def fetch_proxy_workloads(read, *, lock_path: Path, budget_s: float = QUOTE_TELE
     def attempt() -> dict:
         return read(time.monotonic() + budget_s)
 
+    waited = time.monotonic()
     with telemetry_lock(lock_path):
+        print(f"NOTE: telemetry lock acquired after waiting {time.monotonic() - waited:.0f}s", file=sys.stderr, flush=True)
         return fetch_with_budget(attempt, budget_s=budget_s + grace_s, attempts=attempts)
 
 

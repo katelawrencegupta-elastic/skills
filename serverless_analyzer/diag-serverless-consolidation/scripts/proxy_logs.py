@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -207,6 +208,15 @@ def summarize(hours: list[dict], total_hours: int | None = None) -> dict:
     return out
 
 
+def _log(message: str) -> None:
+    """Timestamped progress line on stderr. Diagnostic only: it never changes what is read or quoted."""
+    print(f"proxy-logs {datetime.now(timezone.utc):%H:%M:%S}Z {message}", file=sys.stderr, flush=True)
+
+
+def _left(deadline: float | None) -> str:
+    return "no deadline" if deadline is None else f"{deadline - time.monotonic():.0f}s of budget left"
+
+
 def _past(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
@@ -223,10 +233,16 @@ def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pa
     for attempt in range(attempts):
         if _past(deadline):
             raise RuntimeError(f"proxy logs exceeded their time budget before {start:%Y-%m-%d %H:00} UTC was read")
+        span = f"{start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} depth {depth} try {attempt + 1}/{attempts}"
+        began = time.monotonic()
+        _log(f"call start {span} ({len(deployment_ids)} deployment(s), {_left(deadline)})")
         try:
-            return _hour_rows(run(base, key, hourly_query(deployment_ids, start, end)))
+            rows = _hour_rows(run(base, key, hourly_query(deployment_ids, start, end)))
+            _log(f"call ok    {span} {time.monotonic() - began:.1f}s, {len(rows)} hourly row(s)")
+            return rows
         except (RuntimeError, OSError) as exc:
             last = exc
+            _log(f"call FAIL  {span} after {time.monotonic() - began:.1f}s: {type(exc).__name__}: {str(exc)[:200]}")
             if attempt + 1 < attempts:
                 wait = pause * (attempt + 1)
                 if deadline is not None:
@@ -236,6 +252,7 @@ def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pa
     if hours <= 1 or depth >= MAX_SPLIT_DEPTH or _past(deadline):
         raise RuntimeError(f"proxy logs failed for {start:%Y-%m-%d %H:00} UTC: {last}")
     mid = start + timedelta(hours=hours // 2)
+    _log(f"splitting {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} at {mid:%H:00} (depth {depth} -> {depth + 1}, {_left(deadline)})")
     return (_read_span(base, key, deployment_ids, start, mid, run, attempts, pause, deadline, depth + 1)
             + _read_span(base, key, deployment_ids, mid, end, run, attempts, pause, deadline, depth + 1))
 
@@ -259,6 +276,9 @@ def search_workload(
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     spans = [(today - timedelta(days=back), today - timedelta(days=back - 1)) for back in range(days, 0, -1)]
 
+    _log(f"workload start: {len(deployment_ids)} deployment(s), {days} day(s), {workers} worker(s), {_left(deadline)}")
+    began_all = time.monotonic()
+
     def read(span: tuple[datetime, datetime]) -> list[dict]:
         return _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline)
 
@@ -268,6 +288,7 @@ def search_workload(
     else:
         parts = [read(span) for span in spans]
     hours: list[dict] = [row for part in parts for row in part]
+    _log(f"workload read {len(hours)} hourly row(s) in {time.monotonic() - began_all:.1f}s")
     if not hours:
         raise RuntimeError("the proxy logs returned no external search or request traffic for these deployments")
     result = summarize(hours, total_hours=days * 24)

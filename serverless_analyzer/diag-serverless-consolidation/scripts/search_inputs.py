@@ -12,6 +12,7 @@ whole 730-hour month, because a bundle holds counters and no hour-by-hour patter
 from __future__ import annotations
 
 import os
+import time
 from collections import defaultdict
 from datetime import datetime
 
@@ -168,13 +169,17 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
     regions: dict[str, dict] = {}
     errors: dict[str, str] = {}
     for region, row in search_region_rows(acc).items():
+        proxy_logs._log(f"region {region}: {len(row['ids'])} deployment(s) {', '.join(row.get('names') or [])}")
+        began = time.monotonic()
         try:
             proxy = proxy_logs.search_workload(base, key, row["ids"], days=days, now=now, run=run, workers=workers, deadline=deadline)
             ingest = ingest_from_diagnostics(row)
         except (ValueError, RuntimeError) as exc:
+            proxy_logs._log(f"region {region}: UNREAD after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
             errors[region] = str(exc)
             regions[region] = {"quote_window_telemetry": _telemetry("incomplete", None, f"{region}: {exc}")}
             continue
+        proxy_logs._log(f"region {region}: read in {time.monotonic() - began:.1f}s")
         regions[region] = {
             "search": proxy["search"], "ingest": ingest, "source": SOURCE, "deployments": row["names"],
             "window_days": proxy["window_days"], "window_start": proxy["window_start"], "window_end": proxy["window_end"],
