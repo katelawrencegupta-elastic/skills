@@ -155,8 +155,13 @@ def _telemetry(status: str, window: dict | None, reason: str | None = None) -> d
     }
 
 
+# Days of one region are read one at a time. The gateway cuts a call off at 120 s, and a heavy region's day
+# takes about 97 s alone but failed at 120 s when four ran at once (2 December 2026, eastus2).
+PROXY_WORKERS = 1
+
+
 def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs.DEFAULT_DAYS,
-                       now: datetime | None = None, run=proxy_logs.run_esql, workers: int = 4,
+                       now: datetime | None = None, run=proxy_logs.run_esql, workers: int = PROXY_WORKERS,
                        deadline: float | None = None, region_budget_s: float | None = None,
                        cache_dir=None, use_cache: bool = True) -> dict:
     """The workload the estimators read: one exact block per region plus an org-wide sum.

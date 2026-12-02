@@ -339,6 +339,16 @@ class SearchAllocationTests(unittest.TestCase):
 
 
 
+class ProxyWorkerDefault(unittest.TestCase):
+    """A region's days are read one at a time: four at once pushed a heavy region past the 120 s gateway limit."""
+
+    def test_regional_workloads_reads_one_day_at_a_time_by_default(self):
+        import inspect
+
+        self.assertEqual(si.PROXY_WORKERS, 1)
+        self.assertEqual(inspect.signature(si.regional_workloads).parameters["workers"].default, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
