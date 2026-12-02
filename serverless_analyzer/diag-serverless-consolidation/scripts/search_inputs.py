@@ -157,33 +157,41 @@ def _telemetry(status: str, window: dict | None, reason: str | None = None) -> d
 
 def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs.DEFAULT_DAYS,
                        now: datetime | None = None, run=proxy_logs.run_esql, workers: int = 4,
-                       deadline: float | None = None) -> dict:
+                       deadline: float | None = None, region_budget_s: float | None = None,
+                       cache_dir=None, use_cache: bool = True) -> dict:
     """The workload the estimators read: one exact block per region plus an org-wide sum.
 
     The org-wide block exists for the what-if deployment-count bars, which still split it by store
     share. It adds the regions' recommended QPS, takes the slowest region's query time and the mean hour share.
 
-    `deadline` is a `time.monotonic()` instant shared by every region. A region still unread when it
-    passes is recorded in `errors` with the time-budget reason, and the regions already read are kept.
+    `deadline` is a `time.monotonic()` instant for the whole read. With `region_budget_s`, each region also
+    gets its own deadline that long from when its read starts, so one slow region cannot spend the budget
+    the next ones need. A region still unread when its deadline passes is recorded in `errors` with the
+    time-budget reason, and the regions already read are kept. `cache_dir` keeps each finished day (see
+    `proxy_logs.search_workload`).
     """
     regions: dict[str, dict] = {}
     errors: dict[str, str] = {}
     for region, row in search_region_rows(acc).items():
         proxy_logs._log(f"region {region}: {len(row['ids'])} deployment(s) {', '.join(row.get('names') or [])}")
         began = time.monotonic()
+        own = deadline
+        if region_budget_s is not None:
+            own = began + region_budget_s if deadline is None else min(deadline, began + region_budget_s)
         try:
-            proxy = proxy_logs.search_workload(base, key, row["ids"], days=days, now=now, run=run, workers=workers, deadline=deadline)
+            proxy = proxy_logs.search_workload(base, key, row["ids"], days=days, now=now, run=run, workers=workers, deadline=own,
+                                               cache_dir=cache_dir, use_cache=use_cache)
             ingest = ingest_from_diagnostics(row)
         except (ValueError, RuntimeError) as exc:
             proxy_logs._log(f"region {region}: UNREAD after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
-            errors[region] = str(exc)
+            errors[region] = f"{exc} [{time.monotonic() - began:.0f}s spent on this region]" if isinstance(exc, RuntimeError) else str(exc)
             regions[region] = {"quote_window_telemetry": _telemetry("incomplete", None, f"{region}: {exc}")}
             continue
         proxy_logs._log(f"region {region}: read in {time.monotonic() - began:.1f}s")
         regions[region] = {
             "search": proxy["search"], "ingest": ingest, "source": SOURCE, "deployments": row["names"],
             "window_days": proxy["window_days"], "window_start": proxy["window_start"], "window_end": proxy["window_end"],
-            "sampled_hours": proxy["sampled_hours"],
+            "sampled_hours": proxy["sampled_hours"], "cached_days": proxy.get("cached_days", 0),
             "quote_window_telemetry": _telemetry("complete", proxy),
         }
     good = [b for b in regions.values() if b.get("search")]

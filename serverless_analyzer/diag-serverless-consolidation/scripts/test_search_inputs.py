@@ -341,3 +341,25 @@ class SearchAllocationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegionBudgetTests(unittest.TestCase):
+    now = datetime(2026, 11, 18, 9, tzinfo=timezone.utc)
+
+    def test_a_slow_region_does_not_leave_the_next_one_unread(self):
+        order = []
+
+        def slow_first(base, key, query):
+            order.append(1)
+            if len(order) == 1:
+                time.sleep(0.3)    # the first call spends more than the region's whole budget
+                raise RuntimeError("proxy logs HTTP 502")
+            return fake_run(base, key, query)
+
+        wl = si.regional_workloads(acc(), "https://x", "k", days=1, now=self.now, run=slow_first, workers=1,
+                                   deadline=time.monotonic() + 60, region_budget_s=0.2)
+        # The first region spent its own budget. The second was still queried: it fails here only because
+        # the fixture has no traffic for it, not because the time ran out.
+        self.assertIn("spent on this region", wl["errors"]["us-central1"])
+        self.assertNotIn("time budget", wl["errors"]["europe-west1"])
+        self.assertIn("no external search", wl["errors"]["europe-west1"])

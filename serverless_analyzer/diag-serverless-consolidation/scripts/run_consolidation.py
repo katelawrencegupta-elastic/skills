@@ -973,12 +973,21 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         import search_inputs
 
         base, key = search_inputs.settings(env)
+        # Each region gets its own budget, so one slow region cannot leave the next ones unread. The whole
+        # read's budget is that many budgets, and fetch_with_budget's backstop follows it.
+        regions_to_read = max(1, len(search_inputs.search_region_rows(diag)))
         fetched = fetch_proxy_workloads(
             lambda deadline: search_inputs.regional_workloads(
                 diag, base, key, days=int(getattr(args, "proxy_days", 7) or 7), deadline=deadline,
+                region_budget_s=QUOTE_TELEMETRY_BUDGET_S,
+                cache_dir=folder.parent / ".proxy_cache", use_cache=not args.fresh,
             ),
             lock_path=folder.parent / ".telemetry.lock",
+            budget_s=QUOTE_TELEMETRY_BUDGET_S * regions_to_read,
         )
+        cached = sum(int(b.get("cached_days") or 0) for b in (fetched.get("regions") or {}).values())
+        if cached:
+            print(f"NOTE: {cached} Search proxy-log day(s) came from the cache of an earlier run (--fresh re-reads them).", file=sys.stderr)
         diag["workload"] = fetched
         (diag.get("sizing") or {}).get("consolidated", {}).setdefault("search", {})["workload"] = diag["workload"]
         for region, why in (fetched.get("errors") or {}).items():

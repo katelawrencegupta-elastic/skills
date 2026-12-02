@@ -286,3 +286,77 @@ class ComplexityRoundingTests(unittest.TestCase):
         self.assertEqual(search_sheet.sheet_complexity({"complexity_ms": 249.9, "complexity": "simple"}, "Peak", notes), "simple")
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimeoutAndCacheTests(unittest.TestCase):
+    day = datetime(2026, 11, 16, tzinfo=timezone.utc)
+    COLS = [{"name": n} for n in ("hour", "search_requests", "peak_minute_search_qps", "search_latency_p90_ms", "search_latency_p99_ms")]
+
+    def ok(self, base, key, query):
+        start = query.split('@timestamp >= "')[1][:13]
+        return {"columns": self.COLS, "values": [[f"{start}:00:00.000Z", 3600, 1.0, 20.0, 40.0]]}
+
+    def test_a_timeout_halves_the_span_at_once_instead_of_retrying_it(self):
+        calls = []
+
+        def slow(base, key, query):
+            start, end = query.split('@timestamp >= "')[1][:13], query.split('@timestamp < "')[1][:13]
+            calls.append((start, end))
+            hours = (datetime.fromisoformat(end + ":00") - datetime.fromisoformat(start + ":00")).total_seconds() / 3600
+            if hours > 12:
+                raise pl.ProxyTimeout("timed out")
+            return self.ok(base, key, query)
+
+        rows = pl._read_span("b", "k", [DEP], self.day, self.day + timedelta(days=1), slow, attempts=3, pause=5.0)
+        self.assertEqual(len(calls), 3)   # one 24 h call, then two 12 h calls: no retry of the 24 h span
+        self.assertEqual(len(rows), 2)
+
+    def test_other_failures_are_still_retried_before_halving(self):
+        calls = []
+
+        def flaky(base, key, query):
+            calls.append(1)
+            if len(calls) < 3:
+                raise RuntimeError("proxy logs HTTP 502")
+            return self.ok(base, key, query)
+
+        pl._read_span("b", "k", [DEP], self.day, self.day + timedelta(days=1), flaky, attempts=3, pause=0)
+        self.assertEqual(len(calls), 3)
+
+    def test_a_rerun_reads_only_the_days_a_failed_run_did_not(self):
+        import tempfile
+        now = datetime(2026, 11, 18, 9, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+
+            def dies_on_nov17(base, key, query):
+                day = query.split('@timestamp >= "')[1][:10]
+                seen.append(day)
+                if day == "2026-11-17":
+                    raise RuntimeError("proxy logs HTTP 502")
+                return self.ok(base, key, query)
+
+            with self.assertRaises(RuntimeError) as ctx:
+                pl.search_workload("b", "k", [DEP], days=2, now=now, run=dies_on_nov17, cache_dir=tmp)
+            self.assertIn("1 of 2 days read", str(ctx.exception))
+            seen.clear()
+            wl = pl.search_workload("b", "k", [DEP], days=2, now=now, run=self.ok, cache_dir=tmp)
+            self.assertEqual(wl["cached_days"], 1)
+            fresh = []
+            pl.search_workload("b", "k", [DEP], days=2, now=now, cache_dir=tmp, use_cache=False,
+                               run=lambda b, k, q: fresh.append(1) or self.ok(b, k, q))
+            self.assertEqual(len(fresh), 2)
+
+    def test_a_day_too_recent_or_a_changed_query_is_not_served_from_the_cache(self):
+        import tempfile
+        now = datetime(2026, 11, 17, 3, tzinfo=timezone.utc)   # Nov 16 ended 3 h ago: inside the settle window
+        with tempfile.TemporaryDirectory() as tmp:
+            pl.search_workload("b", "k", [DEP], days=1, now=now, run=self.ok, cache_dir=tmp)
+            self.assertEqual(list(__import__("pathlib").Path(tmp).glob("*.json")), [])
+            late = datetime(2026, 11, 17, 9, tzinfo=timezone.utc)
+            pl.search_workload("b", "k", [DEP], days=1, now=late, run=self.ok, cache_dir=tmp)
+            other = "b" * 32
+            calls = []
+            pl.search_workload("b", "k", [other], days=1, now=late, cache_dir=tmp,
+                               run=lambda b, k, q: calls.append(1) or self.ok(b, k, q))
+            self.assertEqual(len(calls), 1)    # different deployment ids, different key

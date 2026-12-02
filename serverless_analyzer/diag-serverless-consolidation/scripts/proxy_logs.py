@@ -13,15 +13,18 @@ rest of the pipeline already carries. Monitoring and browser traffic is dropped 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import socket
 import sys
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from constants import HOURS_PER_MONTH, MODERATE_MAX_MS, SIMPLE_MAX_MS
 
@@ -32,6 +35,14 @@ REQUEST_TIMEOUT_S = 300
 # A span that keeps failing is halved at most this many times (24 h, 12 h, 6 h, 3 h). Halving is for a
 # gateway that times out on a big span; it is not a way to keep retrying a cluster that is down.
 MAX_SPLIT_DEPTH = 3
+# A finished UTC day is cached once it is this many hours old, so a late-arriving log line cannot be frozen
+# into the cache. The cache key is the query text, so a change to the query, the user-agent list or the
+# deployment ids is a different key and never reads an old day.
+CACHE_SETTLE_HOURS = 6
+
+
+class ProxyTimeout(RuntimeError):
+    """A call that timed out (socket timeout, HTTP 408 or 504). Retrying the same span only waits again, so it is halved."""
 # Peak window from the query: weekdays (Mon=1 .. Sun=7), UTC hours 13 up to but not including 23.
 PEAK_WEEKDAYS = 5
 PEAK_START_HOUR = 13
@@ -69,7 +80,14 @@ def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) 
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
             return raw_response(json.load(resp))
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"proxy logs HTTP {exc.code}: {exc.read(300)!r}") from exc
+        kind = ProxyTimeout if exc.code in (408, 504) else RuntimeError
+        raise kind(f"proxy logs HTTP {exc.code}: {exc.read(300)!r}") from exc
+    except (socket.timeout, TimeoutError) as exc:
+        raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+        raise
 
 
 def raw_response(body) -> dict:
@@ -240,6 +258,11 @@ def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pa
             rows = _hour_rows(run(base, key, hourly_query(deployment_ids, start, end)))
             _log(f"call ok    {span} {time.monotonic() - began:.1f}s, {len(rows)} hourly row(s)")
             return rows
+        except ProxyTimeout as exc:
+            # The span is too big for the gateway. The same call would wait out the same timeout, so halve it now.
+            last = exc
+            _log(f"call TIMEOUT {span} after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
+            break
         except (RuntimeError, OSError) as exc:
             last = exc
             _log(f"call FAIL  {span} after {time.monotonic() - began:.1f}s: {type(exc).__name__}: {str(exc)[:200]}")
@@ -257,9 +280,33 @@ def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pa
             + _read_span(base, key, deployment_ids, mid, end, run, attempts, pause, deadline, depth + 1))
 
 
+def _cache_file(cache_dir: Path, deployment_ids: list[str], start: datetime, end: datetime) -> Path:
+    digest = hashlib.sha256(hourly_query(deployment_ids, start, end).encode()).hexdigest()[:32]
+    return Path(cache_dir) / f"{start:%Y-%m-%d}_{digest}.json"
+
+
+def _cache_load(path: Path) -> list[dict] | None:
+    try:
+        rows = json.loads(path.read_text())
+        return [{**row, "hour": datetime.fromisoformat(row["hour"])} for row in rows]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _cache_save(path: Path, rows: list[dict]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps([{**row, "hour": row["hour"].isoformat()} for row in rows]))
+        tmp.replace(path)
+    except OSError:
+        pass  # a cache that cannot be written costs a re-read, not the run
+
+
 def search_workload(
     base: str, key: str, deployment_ids: list[str], *, days: int = DEFAULT_DAYS, now: datetime | None = None,
     run=run_esql, workers: int = 1, deadline: float | None = None,
+    cache_dir: Path | None = None, use_cache: bool = True,
 ) -> dict:
     """The Search workload the estimators read, from the last `days` complete UTC days.
 
@@ -267,6 +314,10 @@ def search_workload(
     p90 latency), complexity (simple, moderate or complex) and pct_hours_mo. The month is split by the
     share of every hour in the window that had requests in each band. An hour with no requests is idle,
     so idle is whatever the two bands leave of the window.
+
+    With `cache_dir`, each finished day is kept on disk once it is `CACHE_SETTLE_HOURS` old, and a rerun reads
+    only the days it does not have. `use_cache=False` re-reads every day (and rewrites the cache). A day that
+    came back partial never reaches the cache, because `raw_response` rejects it first.
     """
     if not deployment_ids:
         raise ValueError("no Search deployments to read from the proxy logs")
@@ -279,14 +330,33 @@ def search_workload(
     _log(f"workload start: {len(deployment_ids)} deployment(s), {days} day(s), {workers} worker(s), {_left(deadline)}")
     began_all = time.monotonic()
 
-    def read(span: tuple[datetime, datetime]) -> list[dict]:
-        return _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline)
+    done: list[int] = []
+    from_cache: list[int] = []
+    cacheable_before = now - timedelta(hours=CACHE_SETTLE_HOURS)
 
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            parts = list(pool.map(read, spans))
-    else:
-        parts = [read(span) for span in spans]
+    def read(span: tuple[datetime, datetime]) -> list[dict]:
+        path = _cache_file(cache_dir, deployment_ids, span[0], span[1]) if cache_dir and span[1] <= cacheable_before else None
+        if path is not None and use_cache:
+            rows = _cache_load(path)
+            if rows is not None:
+                done.append(1)
+                from_cache.append(1)
+                return rows
+        rows = _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline)
+        if path is not None:
+            _cache_save(path, rows)
+        done.append(1)
+        return rows
+
+    try:
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                parts = list(pool.map(read, spans))
+        else:
+            parts = [read(span) for span in spans]
+    except RuntimeError as exc:
+        saved = " The days read are kept for the next run." if cache_dir else ""
+        raise RuntimeError(f"{exc} ({len(done)} of {days} days read.{saved})") from exc
     hours: list[dict] = [row for part in parts for row in part]
     _log(f"workload read {len(hours)} hourly row(s) in {time.monotonic() - began_all:.1f}s")
     if not hours:
@@ -316,6 +386,7 @@ def search_workload(
         "window_start": (today - timedelta(days=days)).strftime("%Y-%m-%d"),
         "window_end": (today - timedelta(days=1)).strftime("%Y-%m-%d"),
         "deployments": list(deployment_ids),
+        "cached_days": len(from_cache),
         # Hours with requests, the hours the shares count. rows_returned also counts zero-request rows.
         "sampled_hours": sum(int(row.get("hours") or 0) for row in result.values()),
         "rows_returned": len(hours),
