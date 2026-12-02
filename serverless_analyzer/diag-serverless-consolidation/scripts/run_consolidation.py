@@ -605,7 +605,8 @@ def consolidation_brief(acc: dict) -> dict:
         out["organization_ids"] = org_ids
     out["support_tier"] = sz.get("support_tier")
     out["support_tier_source"] = "--support" if sz.get("support_tier_set") else (sz.get("support_tier_source") or "default")
-    out["support_uplift"] = support_uplift_drivers(((cons.get("cost_by_deployment") or {}).get("rows")) or [], sz.get("support_tier"))
+    out["ech_plan"] = sz.get("ech_plan")
+    out["support_uplift"] = support_uplift_drivers(((cons.get("cost_by_deployment") or {}).get("rows")) or [], sz.get("support_tier"), sz.get("ech_plan"))
     out["search_allocation"] = cons.get("search_allocation")
     out["excluded_from_estimate"] = list(EXCLUDED_FROM_ESTIMATE)
     power = _search_power_brief(cons.get("search_power"))
@@ -690,6 +691,10 @@ def chat_lines(brief: dict) -> list[str]:
         head.append(
             f"Support: {uplift.get('tier')} at {int(round(float(uplift.get('pct') or 0) * 100))}% is ${float(uplift.get('uplift_mo') or 0):,.0f}/mo "
             f"of the ${float(uplift.get('gap_mo') or 0):,.0f}/mo that {n} deployment{'s' if n != 1 else ''} cost above ECH ({brief.get('support_tier_source')})."
+            + (
+                f" The account is on {uplift['ech_plan']} on ECH, so the step up to Enterprise is ${float(uplift.get('step_up_mo') or 0):,.0f}/mo of it."
+                if uplift.get("ech_plan") and uplift.get("step_up_mo") else ""
+            )
         )
 
     links = brief.get("links") or {}

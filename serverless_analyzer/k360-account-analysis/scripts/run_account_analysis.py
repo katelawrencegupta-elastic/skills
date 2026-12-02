@@ -280,7 +280,7 @@ def parse_args(argv=None, description: str | None = None):
     ap.add_argument("--allow-nearest-region", action="store_true", help="When the provider default is also absent, price the nearest same-provider region. A region that is not listed is otherwise priced as AWS us-east-1, Azure eastus, or GCP us-east1. Integrity still fails.")
     ap.add_argument("--proxy-days", type=int, default=7, help="Consolidation only: complete UTC days of service proxy request logs to read for Search QPS, complexity and hour shares (default 7)")
     ap.add_argument("--search-notebook", action="store_true", help="Price Search with the es3-estimator notebook library instead of the Search estimator sheet (the default)")
-    ap.add_argument("--support", default=None, help="Support tier written to the serverless estimators: Standard, Gold, Platinum or Enterprise (Limited, Base, Enhanced and Premium also work). Default Premium, which the estimator prices as Enterprise (15%%). It is not read from the account.")
+    ap.add_argument("--support", default=None, type=lambda v: str(v).strip().title(), choices=["Enterprise", "Premium", "Standard"], help="Support on the serverless estimate: Enterprise (15%%, the default; Premium is the same) or Standard (none). Serverless adds Enterprise support only, so Gold and Platinum are not accepted.")
     args = ap.parse_args(argv)
     if not 1 <= int(args.lookback_days) <= 365:
         ap.error("--lookback-days must be from 1 to 365")

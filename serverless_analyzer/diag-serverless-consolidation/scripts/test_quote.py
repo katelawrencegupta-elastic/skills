@@ -1231,16 +1231,29 @@ class SupportUpliftCoverTests(unittest.TestCase):
         self.assertIn("Platinum support adds 10%", _support_uplift_cover(acc, c))
         self.assertEqual(_support_uplift_cover({"sizing": {"support_tier": "Standard"}}, c), "")
 
-    def test_the_tier_note_says_whether_the_tier_was_set(self):
-        from render_pdf import _support_uplift_cover
+    def test_the_callout_names_the_step_up_from_the_accounts_plan(self):
+        from render_pdf import _support_uplift_cover, support_uplift_drivers
         c = {"cost_by_deployment": {"rows": self.ROWS}}
-        chosen = _support_uplift_cover({"sizing": {"support_tier": "Platinum", "support_tier_set": True}}, c)
-        self.assertIn("The tier was set with --support Platinum", chosen)
-        self.assertNotIn("Premium", chosen)
-        default = _support_uplift_cover({"sizing": {"support_tier": "Premium"}}, c)
-        self.assertIn("sizing's default (Premium, priced as Enterprise)", default)
-        plan = _support_uplift_cover({"sizing": {"support_tier": "Platinum", "support_tier_source": "K360 plan"}}, c)
-        self.assertIn("account's K360 plan, Platinum", plan)
+        # Serverless offers Enterprise only, so the estimate is Premium (Enterprise) whatever the ECH plan is.
+        out = _support_uplift_cover({"sizing": {"support_tier": "Premium", "ech_plan": "Platinum"}}, c)
+        self.assertIn("Enterprise support adds 15%", out)
+        self.assertIn("on Platinum on ECH (10%)", out)
+        self.assertIn("steps up from 10% to 15%", out)
+        found = support_uplift_drivers(self.ROWS, "Premium", "Platinum")
+        self.assertAlmostEqual(found["drivers"][0]["step_up_mo"], 52341 * 0.05 / 1.15, places=2)
+        self.assertAlmostEqual(found["step_up_mo"], sum(d["step_up_mo"] for d in found["drivers"]), places=2)
+        same = _support_uplift_cover({"sizing": {"support_tier": "Premium", "ech_plan": "Enterprise"}}, c)
+        self.assertIn("the same support as the estimate", same)
+        self.assertNotIn("steps up", same)
+        self.assertIn("gave no plan", _support_uplift_cover({"sizing": {"support_tier": "Premium"}}, c))
+
+    def test_support_on_the_estimate_is_enterprise_or_none(self):
+        from run_account_analysis import parse_args
+        self.assertEqual(parse_args(argv=["--org", "X", "--support", "enterprise"]).support, "Enterprise")
+        self.assertEqual(parse_args(argv=["--org", "X", "--support", "standard"]).support, "Standard")
+        for refused in ("Platinum", "Gold"):
+            with self.assertRaises(SystemExit):
+                parse_args(argv=["--org", "X", "--support", refused])
 
 
 class CoverStackTests(unittest.TestCase):

@@ -2198,18 +2198,25 @@ _SUPPORT_ALIAS = {"limited": "standard", "base": "gold", "enhanced": "platinum",
 _SUPPORT_DRIVER_SHARE = 0.5
 
 
-def support_uplift_drivers(rows: list[dict], tier: str | None) -> dict | None:
+def support_uplift_drivers(rows: list[dict], tier: str | None, ech_plan: str | None = None) -> dict | None:
     """Priced deployments where serverless costs more than ECH and the support uplift is most of the gap.
 
     The uplift is a percentage on the whole estimator price, so a project's uplift is its price times
     pct / (1 + pct). The ECH figure is the K360 billed cost, which has no support line: the plan is in the SKU rate. None when
     the tier carries no uplift or no deployment costs more on serverless.
+
+    `tier` is what the estimate carries: Serverless offers Enterprise support only. `ech_plan` is the account's own plan on ECH.
+    When its percentage is lower, the estimate steps up, and `step_up_mo` is that step on these deployments: the part of the
+    support dollars that the ECH rate, which carries the plan's premium, does not already hold.
     """
     key = str(tier or "Premium").strip().lower()
     key = _SUPPORT_ALIAS.get(key, key)
     pct = _SUPPORT_UPLIFT.get(key)
     if not pct:
         return None
+    plan_key = _SUPPORT_ALIAS.get(str(ech_plan or "").strip().lower(), str(ech_plan or "").strip().lower())
+    plan_pct = _SUPPORT_UPLIFT.get(plan_key)
+    step = max(0.0, pct - plan_pct) if plan_pct is not None else None
     drivers = []
     for r in rows or []:
         if not isinstance(r, dict) or r.get("status") != "priced":
@@ -2223,12 +2230,15 @@ def support_uplift_drivers(rows: list[dict], tier: str | None) -> dict | None:
             drivers.append({
                 "name": r.get("name"), "ech_mo": float(ech), "serverless_mo": float(project) + float(r.get("ml_mo") or 0),
                 "gap_mo": gap, "uplift_mo": uplift, "gap_without_support_mo": gap - uplift,
+                "step_up_mo": None if step is None else float(project) * step / (1 + pct),
             })
     if not drivers:
         return None
     drivers.sort(key=lambda d: -d["gap_mo"])
     return {"tier": key.title(), "pct": pct, "drivers": drivers,
-            "gap_mo": sum(d["gap_mo"] for d in drivers), "uplift_mo": sum(d["uplift_mo"] for d in drivers)}
+            "gap_mo": sum(d["gap_mo"] for d in drivers), "uplift_mo": sum(d["uplift_mo"] for d in drivers),
+            "ech_plan": plan_key.title() if plan_pct is not None else None, "ech_plan_pct": plan_pct,
+            "step_up_mo": None if step is None else sum(d["step_up_mo"] for d in drivers)}
 
 
 def _support_uplift_cover(acc: dict, c: dict) -> str:
@@ -2237,7 +2247,7 @@ def _support_uplift_cover(acc: dict, c: dict) -> str:
     Fires for any tier that carries an uplift (Platinum 10%, Enterprise 15%, Gold 5%), so a Platinum
     account in the same position is flagged the same way, with its own percentage.
     """
-    found = support_uplift_drivers(((c or {}).get("cost_by_deployment") or {}).get("rows") or [], (acc.get("sizing") or {}).get("support_tier"))
+    found = support_uplift_drivers(((c or {}).get("cost_by_deployment") or {}).get("rows") or [], (acc.get("sizing") or {}).get("support_tier"), (acc.get("sizing") or {}).get("ech_plan"))
     if not found:
         return ""
     d, pct = found["drivers"], int(round(found["pct"] * 100))
@@ -2247,17 +2257,22 @@ def _support_uplift_cover(acc: dict, c: dict) -> str:
         for x in d[:4]
     ) + ("" if len(d) <= 4 else f"; {len(d) - 4} more")
     sizing = acc.get("sizing") or {}
-    if sizing.get("support_tier_set"):
-        tier_note = f"The tier was set with --support {esc(found['tier'])}."
-    elif sizing.get("support_tier_source") == "K360 plan":
-        tier_note = f"The tier is the account's K360 plan, {esc(found['tier'])}; --support overrides it."
+    plan, plan_pct = found.get("ech_plan"), found.get("ech_plan_pct")
+    if plan and plan_pct is not None and plan_pct < found["pct"]:
+        # The account is on a lower plan on ECH. Serverless offers Enterprise only, so moving steps the support up.
+        tier_note = (
+            f"This account is on {esc(plan)} on ECH ({int(round(plan_pct * 100))}%). Serverless offers Enterprise support only, so the estimate steps up "
+            f"from {int(round(plan_pct * 100))}% to {pct}%: {usd(found['step_up_mo'])}/mo of the support figure is that step."
+        )
+    elif plan:
+        tier_note = f"This account is on {esc(plan)} on ECH, the same support as the estimate."
     else:
-        tier_note = "The tier is the sizing's default (Premium, priced as Enterprise): K360 gave no plan. --support sets it."
+        tier_note = "K360 gave no plan for this account."
     body = (
         f"{len(d)} {'deployments cost' if len(d) != 1 else 'deployment costs'} more on serverless mainly because the estimator adds "
         f"{esc(found['tier'])} support at {pct}% to the whole price. ECH capacity is billed by plan (every K360 capacity SKU is Cloud-&lt;plan&gt;_…) with no separate support line, so the ECH figure carries its plan inside the rate. "
         f"Support is {usd(found['uplift_mo'])} of the {usd(found['gap_mo'])}/mo these deployments cost above ECH. {named}. "
-        f"{tier_note} Whether the plan premium inside the ECH rate is as large as the estimator's {pct}% is not established from billing, so treat this support share as the part of the gap to check before presenting it as a platform cost difference."
+        f"{tier_note} Whether the premium inside the ECH rate matches the plan's percentage is not established from billing, so treat the support share as the part of the gap to check before presenting it as a platform cost difference."
     )
     return callout(f"Why serverless costs more here: {found['tier']} support adds {pct}%", body, "warning")
 
@@ -4183,7 +4198,7 @@ def sizing_inputs_section(acc: dict) -> str:
             cell_rows, ["left", "left", "left", "left", "right", "left", "right", "right"],
         )
     search_rows = []
-    support = _txt(sz.get("support_tier"))
+    support = _txt(_SUPPORT_ALIAS.get(str(sz.get("support_tier") or "").lower(), sz.get("support_tier")).title() if sz.get("support_tier") else None)
     for p in projects:
         if per_project:
             break  # the per-project table above is the Search sizing: one row per project, not one per region
