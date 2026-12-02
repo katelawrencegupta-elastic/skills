@@ -45,6 +45,63 @@ def _check_names() -> set[str]:
     return names
 
 
+def _warning_checks() -> set[str]:
+    """Every check name the code can mark `warning`, read from quote_checks.py.
+
+    A function that assigns a `warning` key owns every check name it builds. A check that takes its name as
+    an argument (`_share_limit_row`) is a warning where a call site passes `blocks_quote=False`.
+    """
+    tree = ast.parse((HERE / "quote_checks.py").read_text())
+
+    def literal_name(call: ast.Call) -> str | None:
+        func = call.func
+        if isinstance(func, ast.Name) and func.id in {"_integrity_row", "_share_limit_row"} and call.args:
+            arg = call.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                return arg.value
+        return None
+
+    names: set[str] = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        sets_warning = any(
+            isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == "warning" for t in node.targets
+            )
+            for node in ast.walk(fn)
+        )
+        if fn.name != "_share_limit_row" and sets_warning:
+            names |= {n for n in (literal_name(c) for c in ast.walk(fn) if isinstance(c, ast.Call)) if n}
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call) and literal_name(call) and any(
+            kw.arg == "blocks_quote" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in call.keywords
+        ):
+            names.add(literal_name(call))
+    return names
+
+
+# Identifies the run. Nothing is read from these to write a quote, so SKILL.md does not list them.
+BRIEF_IDENTITY_KEYS = {"customer", "date", "run_key", "organization_id", "organization_ids"}
+
+
+def _emitted_brief_keys() -> set[str]:
+    """The top-level keys `consolidation_brief` writes, read from run_consolidation.py."""
+    tree = ast.parse((HERE / "run_consolidation.py").read_text())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "consolidation_brief")
+    keys: set[str] = set()
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "out" and isinstance(node.value, ast.Dict):
+                keys |= {k.value for k in node.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == "out" \
+                    and isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                keys.add(target.slice.value)
+    return keys
+
+
 def _table_checks() -> set[str]:
     text = (SKILL / "references" / "calculations.md").read_text()
     found = set()
@@ -193,6 +250,22 @@ class DocLintTests(unittest.TestCase):
         missing = [key for key in sorted(_brief_keys()) if f'"{key}"' not in source and f"'{key}'" not in source]
         self.assertEqual(missing, [])
 
+
+    def test_every_check_that_can_warn_is_named_in_the_warning_lists(self):
+        """SKILL.md and calculations.md each list the checks that warn instead of failing the quote."""
+        skill = next(line for line in (SKILL / "SKILL.md").read_text().splitlines() if " are warnings" in line)
+        calc = next(line for line in (SKILL / "references" / "calculations.md").read_text().splitlines() if " are the exception" in line)
+        warns = _warning_checks()
+        self.assertTrue(warns, "no warning check found: the AST scan is broken")
+        self.assertEqual(sorted(n for n in warns if n not in skill), [], "missing from SKILL.md")
+        self.assertEqual(sorted(n for n in warns if n not in calc), [], "missing from calculations.md")
+
+    def test_the_brief_keys_the_run_writes_are_named_in_the_skill(self):
+        """The other direction of the brief-key test: a key the brief carries and the skill never mentions."""
+        keys = _emitted_brief_keys()
+        self.assertGreater(len(keys), 20, "the AST scan of consolidation_brief is broken")
+        unlisted = keys - _brief_keys() - BRIEF_IDENTITY_KEYS
+        self.assertEqual(sorted(unlisted), [])
 
 
 class NoRetentionDefaultTests(unittest.TestCase):
