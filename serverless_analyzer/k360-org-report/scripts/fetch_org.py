@@ -46,6 +46,10 @@ DEP_NAME_AGG = {
 }
 COMPOSITE_MAX_PAGES = 10000
 ES_RETRIES = 3
+# The index-telemetry (workload) fetch reads every index of the org, in batches. One call is bounded
+# (180 s, retried), but a big fleet has dozens of batches, so the fetch as a whole gets this long. Past
+# it the batches already read are dropped and Search is not quoted from a partial index set.
+WORKLOAD_BUDGET_S = 900
 # A storage snapshot older than this many days before the range end is stale.
 STORAGE_STALE_DAYS = 45
 # A deployment with no bill in this many days before the range end is not in org stored GB.
@@ -92,7 +96,12 @@ def es_base_and_key(env: dict[str, str]) -> tuple[str, str]:
     return kibana.rstrip("/").replace(".kb.", ".es."), key
 
 
-def es_post(base: str, key: str, path: str, body: dict) -> dict:
+def _progress(message: str) -> None:
+    """Timestamped progress line on stderr. Diagnostic only."""
+    print(f"k360 {datetime.now(timezone.utc):%H:%M:%S}Z {message}", file=sys.stderr, flush=True)
+
+
+def es_post(base: str, key: str, path: str, body: dict, deadline: float | None = None) -> dict:
     req = urllib.request.Request(
         f"{base}/{path.lstrip('/')}",
         data=json.dumps(body).encode(),
@@ -102,8 +111,15 @@ def es_post(base: str, key: str, path: str, body: dict) -> dict:
     # A long composite walk (hundreds of pages) must not turn into "incomplete data" because one page
     # hit a timeout, a dropped connection, or a 429/5xx. Retry those; anything else fails at once.
     for attempt in range(ES_RETRIES + 1):
+        timeout = 180
+        if deadline is not None:
+            # Past the deadline no call is made, and a call in flight is cut short at it.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"time budget spent before {path} was read")
+            timeout = max(5, min(180, left))
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as e:
             if e.code in (429, 502, 503, 504) and attempt < ES_RETRIES:
@@ -143,6 +159,8 @@ def composite_pages(base: str, key: str, path: str, body: dict, agg_name: str, c
                 consume(bucket)
             pages += 1
             buckets += len(page_buckets)
+            if pages % 10 == 0:
+                _progress(f"{agg_name} composite: {pages} pages, {buckets} buckets so far")
             next_after = result.get("after_key")
             if not page_buckets or not next_after:
                 return {"complete": True, "pages": pages, "buckets": buckets}
@@ -455,41 +473,61 @@ def _workload_index_names(base: str, key: str, org: dict, time_range: dict) -> t
     return [name for name in names if name], bool(status.get("complete"))
 
 
-def _workload_histogram(base: str, key: str, org: dict, hist_range: dict, names: list[str]) -> list[dict]:
-    """Daily max counters for `names`, in batches that stay under the bucket limit."""
-    merged: dict[str, dict[str, dict]] = {}
-    for start in range(0, len(names), _WORKLOAD_HIST_BATCH):
-        chunk = names[start:start + _WORKLOAD_HIST_BATCH]
-        hist = es_post(
-            base,
-            key,
-            "cloud-tracker-index_telemetry-*/_search",
-            {
-                "size": 0,
-                "query": {"bool": {"filter": [
-                    org,
-                    {"range": {"@timestamp": hist_range}},
-                    {"terms": {"index.name": chunk}},
-                ]}},
+def _workload_histogram_body(org: dict, hist_range: dict, chunk: list[str]) -> dict:
+    return {
+        "size": 0,
+        "query": {"bool": {"filter": [
+            org,
+            {"range": {"@timestamp": hist_range}},
+            {"terms": {"index.name": chunk}},
+        ]}},
+        "aggs": {
+            "by_day": {
+                "date_histogram": {"field": "@timestamp", "calendar_interval": "day"},
                 "aggs": {
-                    "by_day": {
-                        "date_histogram": {"field": "@timestamp", "calendar_interval": "day"},
+                    "by_idx": {
+                        "terms": {"field": "index.name", "size": len(chunk)},
                         "aggs": {
-                            "by_idx": {
-                                "terms": {"field": "index.name", "size": len(chunk)},
-                                "aggs": {
-                                    "st": {"max": {"field": "index.search_total"}},
-                                    "tm": {"max": {"field": "index.search_time_ms"}},
-                                    "docs": {"max": {"field": "index.docs_count"}},
-                                    "size": {"max": {"field": "index.dataset_size_bytes"}},
-                                    "doc_count": {"max": {"field": "index.docs_count"}},
-                                },
-                            }
+                            "st": {"max": {"field": "index.search_total"}},
+                            "tm": {"max": {"field": "index.search_time_ms"}},
+                            "docs": {"max": {"field": "index.docs_count"}},
+                            "size": {"max": {"field": "index.dataset_size_bytes"}},
+                            "doc_count": {"max": {"field": "index.docs_count"}},
                         },
                     }
                 },
-            },
-        )
+            }
+        },
+    }
+
+
+def _workload_histogram(base: str, key: str, org: dict, hist_range: dict, names: list[str],
+                        deadline: float | None = None, status: dict | None = None) -> list[dict]:
+    """Daily max counters for `names`, in batches that stay under the bucket limit.
+
+    `deadline` is a `time.monotonic()` instant. When it passes, or a batch fails for good, the reading
+    stops and `status["complete"]` is False: the rows returned are a partial index set and must not be
+    quoted. `status` also carries the batch counts and the reason.
+    """
+    merged: dict[str, dict[str, dict]] = {}
+    batches = (len(names) + _WORKLOAD_HIST_BATCH - 1) // _WORKLOAD_HIST_BATCH
+    status = status if status is not None else {}
+    status.update({"complete": True, "batches": batches, "done": 0})
+    for number, start in enumerate(range(0, len(names), _WORKLOAD_HIST_BATCH), 1):
+        chunk = names[start:start + _WORKLOAD_HIST_BATCH]
+        began = time.monotonic()
+        _progress(f"workload histogram batch {number}/{batches} ({len(chunk)} indices) start")
+        try:
+            hist = es_post(
+                base, key, "cloud-tracker-index_telemetry-*/_search",
+                _workload_histogram_body(org, hist_range, chunk), deadline=deadline,
+            )
+        except (TimeoutError, OSError, SystemExit) as exc:
+            _progress(f"workload histogram batch {number}/{batches} FAILED after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
+            status.update({"complete": False, "reason": f"batch {number} of {batches}: {str(exc)[:200]}"})
+            break
+        status["done"] = number
+        _progress(f"workload histogram batch {number}/{batches} ok in {time.monotonic() - began:.1f}s")
         for bucket in (hist.get("aggregations") or {}).get("by_day", {}).get("buckets") or []:
             day = str(bucket.get("key_as_string") or "")[:10]
             slot = merged.setdefault(day, {})
@@ -582,7 +620,19 @@ def fetch_workload(
             empty["notes"] = ["index telemetry composite did not finish; Search is not quoted from a partial index set"]
         return empty
 
-    day_buckets = _workload_histogram(base, key, org, hist_range, names)
+    _progress(f"workload: {len(names)} indices, reading in batches (budget {WORKLOAD_BUDGET_S}s)")
+    hist_status: dict = {}
+    day_buckets = _workload_histogram(
+        base, key, org, hist_range, names, deadline=time.monotonic() + WORKLOAD_BUDGET_S, status=hist_status,
+    )
+    if not hist_status.get("complete"):
+        # A partial index set undercounts search and ingest, so none of it is used.
+        empty["notes"] = [
+            f"index telemetry read {hist_status.get('done')} of {hist_status.get('batches')} batches "
+            f"({hist_status.get('reason')}); Search is not quoted from a partial index set"
+        ]
+        empty["indices_complete"] = False
+        return empty
     series: dict[str, dict[str, tuple[float, float, float, float, float]]] = defaultdict(dict)
     days: list[str] = []
     for b in day_buckets:
