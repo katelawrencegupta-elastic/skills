@@ -386,6 +386,16 @@ class NoRetentionDefaultTests(unittest.TestCase):
                     hits.append(f"{path.name}:{n}")
         self.assertEqual(hits, [])
 
+    def test_no_source_string_or_docstring_describes_a_30_day_default(self):
+        phrases = ("else 30 days", "Assumed 30-day", "assumed 30-day", "30-day default", "defaults to 30 days")
+        hits = []
+        for path in self._sources():
+            text = path.read_text()
+            for phrase in phrases:
+                if phrase in text:
+                    hits.append(f"{path.name}: {phrase}")
+        self.assertEqual(hits, [])
+
     def test_the_documented_limit_codes_are_the_emitted_ones(self):
         calc = (SKILL / "references" / "calculations.md").read_text()
         emitted = (HERE / "diag_account.py").read_text()
