@@ -12,7 +12,7 @@ from consolidation_scope import (
     e73_blocks_quote, ingest_echo, integrity_score, region_match_how, unpriced_reason,
 )
 from search_inputs import exact_inputs
-from diag_inputs import written_month
+from diag_inputs import retention_applies, written_month
 
 def es3_estimator_python() -> str:
     """Interpreter the es3 notebook library runs under."""
@@ -851,6 +851,8 @@ def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headl
             "explicit_days": (acc.get("meta") or {}).get("retention_days"),
             "basis": (acc.get("meta") or {}).get("retention_month_basis"),
             "has_bulk": float((coverage or {}).get("bulk_gb_day") or 0) > 0,
+            # False for a fleet with no Observability or Security bulk: nothing priced uses a month.
+            "applies": retention_applies((acc.get("solutions") or {}).get("by_deployment")),
         },
         "eis": (by_solution.get("search") or {}).get("eis_data_status"),
         "search_regions": (by_solution.get("search") or {}).get("by_region") or [],

@@ -91,6 +91,67 @@ class SearchRegionsQuotedWeightTests(unittest.TestCase):
         self.assertTrue(row["warning"])
 
 
+class RetentionAppliesTests(unittest.TestCase):
+    """Retention sets the Observability and Security estimators' ladder. Search disk is not scaled by it."""
+
+    def rows(self, *specs):
+        return [{"name": f"d{i}", "solution": sol, "platform": plat, "daily_raw_gb": gb} for i, (sol, plat, gb) in enumerate(specs)]
+
+    def test_only_observability_or_security_bulk_makes_retention_apply(self):
+        from diag_inputs import retention_applies
+        self.assertTrue(retention_applies(self.rows(("observability", "ech", 5.0))))
+        self.assertTrue(retention_applies(self.rows(("security", "ech", 0.5), ("search", "ech", 9.0))))
+        self.assertFalse(retention_applies(self.rows(("search", "ech", 18.3))))
+        self.assertFalse(retention_applies(self.rows(("observability", "serverless", 5.0))))
+        self.assertFalse(retention_applies(self.rows(("observability", "ech", 0.0))))
+        self.assertFalse(retention_applies([]))
+        self.assertFalse(retention_applies(None))
+
+    def test_the_basis_check_is_not_applicable_when_retention_does_not_apply(self):
+        from quote_checks import _retention_row
+        coverage = {"bulk_gb_day": 18.32, "retention_policy_bulk_gb_day": 0.0}
+        self.assertFalse(_retention_row(coverage)["passed"] is None)             # applies by default: scored, as before
+        row = _retention_row(coverage, applies=False)
+        self.assertIsNone(row["score"])
+        self.assertIsNone(row["passed"])
+        self.assertNotIn("warning", row)
+        self.assertIn("Search", row["detail"])
+
+    def test_the_month_check_is_not_applicable_when_retention_does_not_apply(self):
+        from quote_checks import _retention_month_row
+        scored = _retention_month_row({"has_bulk": True, "months": None})
+        self.assertEqual(scored["score"], 0.0)                                   # unchanged when it applies
+        self.assertTrue(scored["warning"])
+        row = _retention_month_row({"has_bulk": True, "months": None, "applies": False})
+        self.assertIsNone(row["score"])
+        self.assertNotIn("warning", row)
+
+    def test_a_search_only_fleet_loses_the_retention_drivers_and_gains_confidence(self):
+        from quote_checks import confidence, integrity_score
+        facts = {
+            "coverage": {"bulk_gb_day": 18.32, "retention_policy_bulk_gb_day": 0.0},
+            "retention_month": {"has_bulk": True, "months": None, "applies": True},
+        }
+        applies = integrity_score(facts)
+        facts["retention_month"] = {**facts["retention_month"], "applies": False}
+        not_applies = integrity_score(facts)
+        names = lambda block: [d["check"] for d in block["confidence"].get("drivers") or []]
+        self.assertIn("Retention basis", names(applies))
+        self.assertNotIn("Retention basis", names(not_applies))
+        self.assertNotIn("Retention month", names(not_applies))
+        self.assertNotIn("Retention basis", [c["check"] for c in not_applies["checks"] if c.get("warning")])
+
+    def test_the_fixtures_follow_what_they_have(self):
+        from fixture_loader import load_case
+        results = {}
+        for name in ("ref-a", "ref-b"):
+            account, infra = load_case(name)
+            cons = build_consolidation(account, infra)
+            results[name] = {c["check"]: c["score"] for c in cons["integrity"]["checks"] if c["check"].startswith("Retention")}
+        self.assertEqual(results["ref-a"], {"Retention basis": None, "Retention month": None})   # Search only
+        self.assertIsNotNone(results["ref-b"]["Retention basis"])                              # Observability and Search
+
+
 class WrittenMonthTests(unittest.TestCase):
     """The written month is `meta.estimate_months` or nothing. No default month stands in for it."""
 

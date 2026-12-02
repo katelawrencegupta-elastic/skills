@@ -106,6 +106,22 @@ def index_retention_months(rows: list[dict]) -> int | None:
     return whole_months(days / DAYS_PER_MONTH)
 
 
+def retention_applies(rows) -> bool:
+    """True when a retention month is used by something priced: an Observability or Security deployment has bulk.
+
+    The month sets the Observability and Security estimators' retained-data ladder. Search disk is the measured
+    local store and is not scaled by it, so a fleet with no Observability or Security bulk has no use for a month,
+    and the retention checks, limits and notes do not apply to it. `rows` are the account's deployment rows.
+    """
+    return any(
+        isinstance(d, dict)
+        and d.get("platform") != "serverless"
+        and (d.get("solution") or "search") in ("observability", "security")
+        and float(d.get("daily_raw_gb") or 0) != 0
+        for d in rows or []
+    )
+
+
 def written_month(meta: dict | None) -> int | None:
     """The month written to the Observability and Security sheets: `meta.estimate_months`, or None.
 

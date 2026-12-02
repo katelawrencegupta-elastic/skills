@@ -547,6 +547,36 @@ class DeploymentIdMatchTests(unittest.TestCase):
         self.assertNotIn("deployment_key_is_name", [row.get("code") for row in out["sizing"]["diagnostics"]["estimation_limits"]])
 
 
+class RetentionLimitsFollowTheSolutionTests(unittest.TestCase):
+    """A retention month matters only where an Observability or Security sheet is written."""
+
+    ID = "a" * 32
+
+    def apply(self, solution):
+        from diag_account import apply_diagnostics
+        acc = {
+            "deployments": {"active": {"month": "2026-10", "names": ["prod"]}},
+            "cloud": {"by_deployment": [{"name": "prod", "provider": "AWS", "region": "us-east-1"}]},
+            "solutions": {"by_deployment": [{"name": "prod", "id": self.ID, "solution": solution, "platform": "ech", "gb": 10, "ecu": 1}], "totals": {}},
+            "sizing": {"consolidated": {}}, "storage": {},
+        }
+        # Bulk, and no index with a retention age and no measured delete age: no month can be ascertained.
+        row = {"name": "prod", "id": self.ID, "bulk_gb_day": 5.0, "store_gb": 10.0}
+        out = apply_diagnostics(acc, [row], {"prod"})
+        diag = out["sizing"]["diagnostics"]
+        return [lim["code"] for lim in diag["estimation_limits"]], " ".join(diag.get("notes") or []) + " " + " ".join(out.get("notes") or [])
+
+    def test_a_search_only_fleet_has_no_retention_limit_or_note(self):
+        codes, notes = self.apply("search")
+        self.assertEqual([c for c in codes if c.startswith("retention")], [])
+        self.assertNotIn("no retention month could be written", notes)
+        self.assertNotIn("retention average", notes)
+
+    def test_an_observability_fleet_with_no_ascertainable_month_still_says_so(self):
+        codes, notes = self.apply("observability")
+        self.assertIn("retention_month_missing", codes)
+
+
 class AccountAnalysisCarriesTheIdTests(unittest.TestCase):
     """The org report's deployment id has to reach the rows this skill matches bundles on."""
 

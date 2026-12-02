@@ -24,7 +24,7 @@ import json
 import re
 from pathlib import Path
 
-from diag_inputs import index_retention_basis, index_retention_months, whole_months, written_month, written_retention_months
+from diag_inputs import index_retention_basis, index_retention_months, retention_applies, whole_months, written_month, written_retention_months
 
 from constants import DAYS_PER_MONTH, RETENTION_UNAGED_MAX_SHARE
 from serverless_regions import is_us_region, serverless_supports, us_alternative
@@ -139,6 +139,9 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
     active_info = (out.get("deployments") or {}).get("active") or {}
     use_active = bool(active_info.get("month")) and bool(active_info.get("names"))
     ech = _ech_rows(out)
+    # A retention month is used only by an Observability or Security sheet. With none, its notes would describe a
+    # number nothing priced reads.
+    retention_note = clamped_notes.append if retention_applies(ech) else (lambda _message: None)
     totals = (out.get("solutions") or {}).get("totals") or {}
     explicit_days = (out.get("meta") or {}).get("retention_days")
     index_months = None if explicit_days else index_retention_months(ech)
@@ -168,7 +171,7 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
         meta["retention_index_weighting"] = weighting
         unit = "month" if index_months == 1 else "months"
         if weighting == "store_weighted":
-            clamped_notes.append(
+            retention_note(
                 f"Store-weighted retention across {count:,} indexes is {days:.1f} days. The estimate prices {index_months} {unit}."
             )
         else:
@@ -176,7 +179,7 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
                 f"{legacy} bundle{'s' if legacy != 1 else ''} had no store weights"
                 if legacy else "no index had local primary store to weight by"
             )
-            clamped_notes.append(
+            retention_note(
                 f"Retention is the plain mean across {count:,} indexes, {days:.1f} days, because {why}. "
                 f"It is not store-weighted. The estimate prices {index_months} {unit}."
             )
@@ -205,7 +208,7 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
             written_months = fallback_months
         written = written_months if daily != 0 else None
         if index_months is None and measured is not None and written_months is not None and abs(written_months - measured) > 0.05:
-            clamped_notes.append(f"{sol} retention measures {measured:.1f} months. The estimate prices {written_months} months.")
+            retention_note(f"{sol} retention measures {measured:.1f} months. The estimate prices {written_months} months.")
         blk["deployments"] = len(group)
         # Deployments that were actually sized: a matched bundle, or priced from K360 on request.
         blk["sized_deployments"] = sum(1 for d in group if d.get("ingest_source") == "diagnostics")
@@ -699,11 +702,13 @@ def apply_diagnostics(
             ),
             "severity": "high",
         })
+    # Retention limits and notes describe the month an Observability or Security sheet is written at.
+    retention_ok = retention_applies(ech_deployments)
     if fallback:
         limitations.append({"code": "missing_diagnostics", "count": fallback, "names": fallback_names[:12], "severity": "high"})
-    if no_age:
+    if no_age and retention_ok:
         limitations.append({"code": "retention_unmeasured", "count": len(no_age), "names": [r["name"] for r in no_age[:12]], "severity": "medium"})
-    if rollover_unknown_share:
+    if rollover_unknown_share and retention_ok:
         limitations.append({
             "code": "retention_rollover_unknown",
             "detail": (
@@ -713,7 +718,7 @@ def apply_diagnostics(
             ),
             "severity": "medium" if rollover_unknown_share > RETENTION_UNAGED_MAX_SHARE else "low",
         })
-    if unaged_retention_rows:
+    if unaged_retention_rows and retention_ok:
         limitations.append({"code": "retention_unaged", "count": len(unaged_retention_rows), "names": [r["name"] for r in unaged_retention_rows[:12]], "severity": "medium"})
     if short:
         limitations.append({"code": "short_diagnostic_window", "count": len(short), "deployments": short[:12], "severity": "medium"})
@@ -725,7 +730,7 @@ def apply_diagnostics(
     # month and no default stands in for it. Retention sets the estimator's retained-data ladder, so say so.
     meta_out = out.get("meta") or {}
     retention_missing = bool(
-        bulk_sum > 0 and meta_out.get("retention_month_basis") == "unascertained"
+        retention_ok and bulk_sum > 0 and meta_out.get("retention_month_basis") == "unascertained"
     )
     if retention_missing:
         limitations.append({
@@ -738,7 +743,7 @@ def apply_diagnostics(
             ),
             "severity": "high",
         })
-    if meta_out.get("retention_index_weighting") == "per_index":
+    if retention_ok and meta_out.get("retention_index_weighting") == "per_index":
         limitations.append({
             "code": "retention_unweighted",
             "detail": (
@@ -796,7 +801,7 @@ def apply_diagnostics(
             f"{fallback} active {noun} {verb} no diagnostic bundle{named}. {adds} no ingest and no stored GB to the estimate. "
             "Pass --unmeasured fail to stop the run."
         )
-    within = [row for row in unaged_retention_rows if row.get("within_threshold")]
+    within = [row for row in unaged_retention_rows if row.get("within_threshold")] if retention_ok else []
     if within:
         shown = ", ".join(
             f"{row['name']} ({float(row.get('unaged_share') or 0) * 100:.1f}%)"
@@ -808,15 +813,15 @@ def apply_diagnostics(
             f"{RETENTION_UNAGED_MAX_SHARE * 100:.0f}% threshold ({shown}). That store is left out of the retention "
             "average. It is not given a default age."
         )
-    if unaged_share is not None and unaged_share > RETENTION_UNAGED_MAX_SHARE:
+    if retention_ok and unaged_share is not None and unaged_share > RETENTION_UNAGED_MAX_SHARE:
         notes.append(
             f"{unaged_share * 100:.0f}% of local store has no ILM delete phase and no data-stream retention. "
             "That store is left out of the retention average: no default age is assumed, and an ILM policy that never "
             "deletes is not read as a month. The written month rests on the rest of the store."
         )
-    elif unaged_retention_rows and not within:
+    elif retention_ok and unaged_retention_rows and not within:
         notes.append("Some local store has no ILM delete phase and no data-stream retention. It is left out of the retention average, with no default age.")
-    if rollover_days_fleet and meta_out.get("retention_month_basis") == "index_average":
+    if retention_ok and rollover_days_fleet and meta_out.get("retention_month_basis") == "index_average":
         notes.append(
             f"Retention counts the time an index sat in hot before it rolled over, {rollover_days_fleet:.1f} days store-weighted. "
             "An ILM delete min_age and a data stream's retention both run from rollover, so an index lives for that age plus "

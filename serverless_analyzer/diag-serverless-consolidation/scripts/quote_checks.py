@@ -257,7 +257,7 @@ def _eis_completeness_row(eis: dict | None) -> dict:
     return _integrity_row("Search EIS data", 0.0, False, f"EIS was not priced: {reason}.")
 
 
-def _retention_row(coverage: dict | None) -> dict:
+def _retention_row(coverage: dict | None, applies: bool = True) -> dict:
     """Share of bulk a configured delete policy or data-stream retention ages.
 
     A deployment counts while the store it leaves without a retention age is inside
@@ -267,6 +267,11 @@ def _retention_row(coverage: dict | None) -> dict:
     bulk without an age is a warning: the quote is still produced, because
     the written month is the index average of the store that has an age, not this share.
     """
+    if not applies:
+        return _integrity_row(
+            "Retention basis", None, None,
+            "Neither Observability nor Security was sized. Retention sets those estimators' retained-data ladder, and Search disk is not scaled by it.",
+        )
     if not coverage:
         return _integrity_row("Retention basis", None, None, "This run has no diagnostic coverage.")
     bulk = float(coverage.get("bulk_gb_day") or 0)
@@ -306,6 +311,8 @@ def _retention_month_row(retention: dict | None) -> dict:
     """
     retention = retention or {}
     months = retention.get("months")
+    if retention.get("applies") is False:
+        return _integrity_row("Retention month", None, None, "Neither Observability nor Security was sized, so no month is needed. Search disk is not scaled by one.")
     if not retention.get("has_bulk"):
         return _integrity_row("Retention month", None, None, "No Observability or Security month was written.")
     if months is None:
@@ -942,7 +949,7 @@ def integrity_score(facts: dict) -> dict:
     checks = [
         _sheet_echo(facts.get("observability") or {}, facts.get("security") or {}, list(facts.get("regional_sheets") or [])),
         _coverage_row(coverage),
-        _retention_row(coverage),
+        _retention_row(coverage, (facts.get("retention_month") or {}).get("applies", True)),
         _retention_month_row(facts.get("retention_month")),
         _rated_row(coverage),
         _priced_row(facts.get("priced")),
