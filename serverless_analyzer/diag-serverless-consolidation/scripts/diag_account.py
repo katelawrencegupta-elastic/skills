@@ -24,7 +24,7 @@ import json
 import re
 from pathlib import Path
 
-from diag_inputs import ESTIMATE_MONTHS, index_retention_basis, index_retention_months, written_retention_months
+from diag_inputs import index_retention_basis, index_retention_months, whole_months, written_month, written_retention_months
 
 from constants import DAYS_PER_MONTH, RETENTION_UNAGED_MAX_SHARE
 from serverless_regions import is_us_region, serverless_supports, us_alternative
@@ -195,7 +195,10 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
         measured = (weighted / weight_bulk / DAYS_PER_MONTH) if weight_bulk else None
         # Index average, rounded up, unless --retention-days named a month. With no index age, no month.
         if explicit_days:
-            written_months = int((out.get("meta") or {}).get("estimate_months") or ESTIMATE_MONTHS)
+            written_months = written_month(out.get("meta"))
+            if written_months is None:
+                # --retention-days names the month: the named age, kept as a whole month.
+                written_months = whole_months(float(explicit_days) / DAYS_PER_MONTH)
         elif index_months is not None:
             written_months = index_months
         else:

@@ -8,10 +8,11 @@ from pathlib import Path
 
 from serverless_regions import group_provider
 from consolidation_scope import (
-    BILLING_WINDOW_MIN_SHARE, ESTIMATE_MONTHS, _clear_components, _money, _stash_model,
+    BILLING_WINDOW_MIN_SHARE, _clear_components, _money, _stash_model,
     e73_blocks_quote, ingest_echo, integrity_score, region_match_how, unpriced_reason,
 )
 from search_inputs import exact_inputs
+from diag_inputs import written_month
 
 def es3_estimator_python() -> str:
     """Interpreter the es3 notebook library runs under."""
@@ -844,7 +845,7 @@ def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headl
         # average set it. The K360 backup prices an assumed month by design, so it is n/a there.
         "retention_month": None if sz.get("ingest_source") != "diagnostics" else {
             # None when no retention could be ascertained: no month was written and nothing stands in for it.
-            "months": None if (acc.get("meta") or {}).get("retention_month_basis") == "unascertained" else int((acc.get("meta") or {}).get("estimate_months") or ESTIMATE_MONTHS),
+            "months": written_month(acc.get("meta")),
             "index_count": (acc.get("meta") or {}).get("retention_index_count"),
             "index_days": (acc.get("meta") or {}).get("retention_index_days"),
             "explicit_days": (acc.get("meta") or {}).get("retention_days"),

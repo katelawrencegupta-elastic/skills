@@ -372,6 +372,20 @@ class NoRetentionDefaultTests(unittest.TestCase):
         self.assertNotIn("default_age", source)
         self.assertNotIn("fallback_30d", (HERE / "diag_inputs.py").read_text())
 
+    @staticmethod
+    def _sources():
+        return [path for path in sorted(HERE.glob("*.py")) if not path.name.startswith("test_") and path.name != "_test_support.py"]
+
+    def test_no_source_defaults_the_written_month_with_or(self):
+        """`estimate_months or 12` writes a month the bundles never measured the moment the value is falsy."""
+        import re
+        hits = []
+        for path in self._sources():
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"\bor\s+(ESTIMATE_MONTHS|12)\b", line) and "estimate_months" in line:
+                    hits.append(f"{path.name}:{n}")
+        self.assertEqual(hits, [])
+
     def test_the_documented_limit_codes_are_the_emitted_ones(self):
         calc = (SKILL / "references" / "calculations.md").read_text()
         emitted = (HERE / "diag_account.py").read_text()

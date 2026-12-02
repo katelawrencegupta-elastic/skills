@@ -35,7 +35,7 @@ K360_SCRIPTS = scripts_dir(_account_root)
 sys.path.insert(0, str(K360_SCRIPTS))
 
 from consolidation import apply_quote_lookback, billed_series, build_consolidation  # noqa: E402
-from diag_inputs import ESTIMATE_MONTHS  # noqa: E402
+from diag_inputs import ESTIMATE_MONTHS, written_month  # noqa: E402
 from privacy import seal_text  # noqa: E402
 from render_pdf import export_documents, support_uplift_drivers  # noqa: E402
 from report_md import render  # noqa: E402
@@ -775,10 +775,8 @@ def _written_months(diag: dict, args) -> int | None:
     `retention_month_basis` `unascertained` means no index had a retention age and no delete age was
     measured. No default month stands in for that.
     """
-    meta = diag.get("meta") or {}
-    if meta.get("retention_month_basis") == "unascertained":
-        return None
-    return int(meta.get("estimate_months") or getattr(args, "estimate_months", None) or ESTIMATE_MONTHS)
+    # `args.estimate_months` is the K360 backup's own month and never stands in for the diagnostic quote's.
+    return written_month(diag.get("meta"))
 
 
 def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args) -> dict | None:

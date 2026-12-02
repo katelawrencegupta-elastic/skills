@@ -106,6 +106,22 @@ def index_retention_months(rows: list[dict]) -> int | None:
     return whole_months(days / DAYS_PER_MONTH)
 
 
+def written_month(meta: dict | None) -> int | None:
+    """The month written to the Observability and Security sheets: `meta.estimate_months`, or None.
+
+    None means no month was ascertained (`retention_month_basis` `unascertained`) or none was recorded. No default
+    month stands in for it, so a caller that gets None writes no month and fills no sheet. A month of 0, a
+    boolean or a non-number is not a month.
+    """
+    meta = meta or {}
+    if meta.get("retention_month_basis") == "unascertained":
+        return None
+    value = meta.get("estimate_months")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) < 1:
+        return None
+    return int(value)
+
+
 def written_retention_months(rows: list[dict]) -> tuple[int | None, str]:
     """(whole month or None, basis) for the Observability and Security sheets when no month was named.
 

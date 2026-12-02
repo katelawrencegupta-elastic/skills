@@ -91,6 +91,39 @@ class SearchRegionsQuotedWeightTests(unittest.TestCase):
         self.assertTrue(row["warning"])
 
 
+class WrittenMonthTests(unittest.TestCase):
+    """The written month is `meta.estimate_months` or nothing. No default month stands in for it."""
+
+    def test_a_recorded_month_is_the_month(self):
+        from diag_inputs import written_month
+        self.assertEqual(written_month({"estimate_months": 6, "retention_month_basis": "index_average"}), 6)
+        self.assertEqual(written_month({"estimate_months": 12.0}), 12)
+
+    def test_no_month_recorded_is_none_and_not_twelve(self):
+        from diag_inputs import written_month
+        for meta in (None, {}, {"estimate_months": None}, {"estimate_months": 0}, {"estimate_months": True}, {"estimate_months": "6"}):
+            self.assertIsNone(written_month(meta), meta)
+
+    def test_an_unascertained_basis_is_none_whatever_else_is_recorded(self):
+        from diag_inputs import written_month
+        self.assertIsNone(written_month({"estimate_months": 12, "retention_month_basis": "unascertained"}))
+
+    def test_the_run_does_not_borrow_the_k360_backup_month(self):
+        import argparse
+        from run_consolidation import _written_months
+        args = argparse.Namespace(estimate_months=12)       # the K360 backup's own default
+        self.assertIsNone(_written_months({"meta": {"retention_month_basis": "index_average"}}, args))
+        self.assertEqual(_written_months({"meta": {"estimate_months": 5}}, args), 5)
+
+    def test_the_brief_and_the_plan_carry_no_month_when_none_was_recorded(self):
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        acc["meta"].pop("estimate_months", None)
+        acc["meta"]["retention_month_basis"] = "index_average"
+        cons = build_consolidation(acc, None)
+        self.assertIsNone(cons["estimate_months"])
+        self.assertNotIn(12, [g.get("retention_months") for g in (cons.get("per_cluster_plan") or {}).get("rows") or []])
+
+
 class SensitivityBaselineTests(unittest.TestCase):
     """The fleet sensitivity starts from the dollar the cover prints, not from the floor."""
 

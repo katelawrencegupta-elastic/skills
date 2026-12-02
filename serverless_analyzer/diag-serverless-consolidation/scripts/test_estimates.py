@@ -721,12 +721,20 @@ class RegionalQuoteTests(unittest.TestCase):
 
     def test_regional_month_keeps_the_fraction_the_fleet_rounds_up(self):
         days = 12.004 * 30.416
-        acc = {"solutions": {"by_deployment": [
+        acc = {"meta": {"estimate_months": 12, "retention_month_basis": "index_average"}, "solutions": {"by_deployment": [
             {"name": "a", "solution": "observability", "platform": "ech", "gb": 10, "ecu": 0, "daily_raw_gb": 10, "retention_days": days},
         ]}}
         groups = _deployment_groups(acc, None, 1)
-        self.assertEqual(groups[0]["retention_months"], 12)   # one-year estimate
+        self.assertEqual(groups[0]["retention_months"], 12)   # the month the run recorded, not a default
         self.assertAlmostEqual(groups[0]["retention_months_measured"], 12.004, places=3)
+
+    def test_a_region_carries_no_month_when_the_run_recorded_none(self):
+        days = 12.004 * 30.416
+        deps = [{"name": "a", "solution": "observability", "platform": "ech", "gb": 10, "ecu": 0, "daily_raw_gb": 10, "retention_days": days}]
+        for meta in ({}, {"estimate_months": None}, {"estimate_months": 12, "retention_month_basis": "unascertained"}):
+            groups = _deployment_groups({"meta": meta, "solutions": {"by_deployment": deps}}, None, 1)
+            self.assertNotIn("retention_months", groups[0], meta)         # no default month stands in
+            self.assertAlmostEqual(groups[0]["retention_months_measured"], 12.004, places=3)
 
 
 class _FakeDrive:

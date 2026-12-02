@@ -25,7 +25,8 @@ from quote_checks import (
     observability_echo_gate,
 )
 
-from constants import DAYS_PER_MONTH, ESTIMATE_MONTHS
+from constants import DAYS_PER_MONTH
+from diag_inputs import written_month
 from consolidation_scope import (
     FIXED_TIERS, O11Y_METER_FACTOR, PRICING_SOURCE, RETENTION_SCENARIOS, TAIL_SHARE_PCT, TOP_N,
     _apply_eis_to_plan, _apply_search_estimator, _apply_sheet_readback, _deployment_bars,
@@ -1032,7 +1033,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "savings": savings,
         "ech_recent_months": recent_ech_months(acc),
         "ech_recent_months_priced": priced_months,
-        "estimate_months": None if (acc.get("meta") or {}).get("retention_month_basis") == "unascertained" else int((acc.get("meta") or {}).get("estimate_months") or 12),
+        "estimate_months": written_month(acc.get("meta")),
         "retention_days": (acc.get("meta") or {}).get("retention_days"),
         "retention_index_days": (acc.get("meta") or {}).get("retention_index_days"),
         "retention_index_count": (acc.get("meta") or {}).get("retention_index_count"),
