@@ -40,7 +40,7 @@ from consolidation_regional import (
 from consolidation_eis import _apply_search_eis, _search_eis, ml_node_ecu
 import search_inputs
 from cost_table import cost_by_deployment, one_to_one_estimates
-from consolidation_headline import apply_one_to_one, apply_peak_month, ceiling_basis, headline_facts
+from consolidation_headline import apply_one_to_one, apply_peak_month, apply_window_average, ceiling_basis, headline_facts
 from serverless_regions import SERVERLESS_REGIONS_READ, SERVERLESS_REGIONS_URL, region_table_age_days, region_table_is_stale
 
 # consolidation.py is also the façade the runner, the renderers and the tests import from.
@@ -821,7 +821,6 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
     if scope and scope.get("status") == "complete" and scope.get("scope") == "priced":
         peak = apply_peak_month(savings, region_support, pricing_model, priced_months)
         if peak:
-            priced_months["headline_basis"] = peak["basis"]
             if peak["at_peak"]:
                 notes.append(
                     f"ECH in the comparison is the highest of the last {len(peak['months'])} complete months, {peak['month']} "
@@ -838,6 +837,9 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
                     "the serverless estimate is sized on the current measured workload, so the comparison is what the "
                     "account pays now, not what it has stopped paying."
                 )
+    elif scope and scope.get("status") == "complete":
+        # `--ech-scope all` compares the whole quote window. The brief says so.
+        apply_window_average(savings, priced_months)
     if pricing_model["model"] == "1to1":
         floor_opt = pricing_model["floor"]
         notes.append(

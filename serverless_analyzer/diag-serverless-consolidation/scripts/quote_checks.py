@@ -797,7 +797,7 @@ def _billing_window_row(window: dict | None) -> dict:
     understate the reduction: the figure on the page is what the account pays now. The check therefore reports
     the move and lowers confidence, and does not block.
 
-    * A bill that grew into its latest month (`headline_basis` `peak_complete_month`) scores 1.0: the headline is
+    * A bill that grew into its latest month (`comparison_basis` `peak_complete_month`) scores 1.0: the headline is
       that month's peak, so the ramp cannot mislead it.
     * Any other unstable window scores 0.0, because the earlier months say the fleet was a different size.
     Fewer than two months is n/a.
@@ -816,13 +816,22 @@ def _billing_window_row(window: dict | None) -> dict:
             f"Each of {len(months)} months is within the bound of {latest.get('month')} (${latest_cost:,.2f}).",
         )
     earlier = ", ".join(f"{row.get('month')} ${float(row.get('cost') or 0):,.2f}" for row in months[:-1])
-    if window.get("headline_basis") == "peak_complete_month":
+    if window.get("comparison_basis") == "peak_complete_month":
         row = _integrity_row(
             "Billing window",
             1.0,
             True,
             f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
             "The headline compares the highest month, not the average.",
+        )
+    elif window.get("comparison_basis") == "window_average":
+        row = _integrity_row(
+            "Billing window",
+            0.0,
+            True,
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
+            "The comparison is the window average (--ech-scope all), which does not represent what the account pays now. "
+            "The quote is still produced.",
         )
     else:
         row = _integrity_row(

@@ -951,11 +951,66 @@ class BillingWindowPeakTests(unittest.TestCase):
         plain = _billing_window_row(unstable)
         self.assertTrue(plain["passed"])
         self.assertTrue(plain["warning"])
-        peak = _billing_window_row({**unstable, "headline_basis": "peak_complete_month"})
+        peak = _billing_window_row({**unstable, "comparison_basis": "peak_complete_month"})
         self.assertTrue(peak["passed"])
         self.assertTrue(peak["warning"])
         self.assertEqual(peak["score"], 1.0)
         self.assertIn("highest month", peak["detail"])
+
+
+class ComparisonBasisInTheBriefTests(unittest.TestCase):
+    """`ech_recent_months_priced` names the figure the cover compares, and agrees with `savings.ech_peak`."""
+
+    def window(self, costs, stable, comparison=None, basis="three_complete_months"):
+        months = [{"month": f"2026-{9 + i:02d}", "cost": c, "stays_on_ech": 0} for i, c in enumerate(costs)]
+        return {"months": months, "stable": stable, "average": sum(costs) / len(costs), "comparison": comparison, "comparison_basis": basis}
+
+    def run_peak(self, priced):
+        from consolidation_headline import apply_peak_month
+        savings = {"serverless_mo": 80000.0, "ech_list_mo": 95000.0, "list_mo": 15000.0, "list_pct": 15.8}
+        peak = apply_peak_month(savings, {}, {"floor": {}}, priced)
+        return savings, peak
+
+    def test_a_stable_window_no_longer_says_three_month_average(self):
+        priced = self.window([90000.0, 95000.0, 100000.0], True, comparison=95000.0)
+        savings, peak = self.run_peak(priced)
+        self.assertEqual(savings["ech_list_mo"], 100000.0)
+        self.assertEqual(priced["comparison"], 100000.0)
+        self.assertEqual(priced["comparison_basis"], "peak_complete_month")
+        self.assertEqual(priced["comparison_basis"], peak["basis"])
+        self.assertEqual(priced["average"], 95000.0)  # the average stays on the record
+
+    def test_a_bill_that_fell_back_says_latest_complete_month(self):
+        priced = self.window([120000.0, 118000.0, 70000.0], False, comparison=70000.0, basis="latest_complete_month")
+        savings, peak = self.run_peak(priced)
+        self.assertEqual(priced["comparison"], 70000.0)
+        self.assertEqual(priced["comparison_basis"], "latest_complete_month")
+        self.assertFalse(peak["at_peak"])
+        self.assertNotIn("headline_basis", priced)
+
+    def test_nothing_is_written_when_there_is_nothing_to_restate(self):
+        priced = self.window([90000.0, 95000.0, 100000.0], True, comparison=95000.0)
+        from consolidation_headline import apply_peak_month
+        self.assertIsNone(apply_peak_month({"serverless_mo": None, "ech_list_mo": 1.0}, {}, {}, priced))
+        self.assertEqual(priced["comparison"], 95000.0)
+        self.assertEqual(priced["comparison_basis"], "three_complete_months")
+
+    def test_the_whole_window_scope_says_window_average(self):
+        from consolidation_headline import apply_window_average
+        priced = self.window([90000.0, 95000.0, 100000.0], True, comparison=95000.0)
+        apply_window_average({"ech_list_mo": 88000.0}, priced)
+        self.assertEqual(priced["comparison_basis"], "window_average")
+        self.assertEqual(priced["comparison"], 88000.0)
+
+    def test_an_unstable_whole_window_comparison_is_a_warning_that_says_so(self):
+        from quote_checks import _billing_window_row
+        priced = self.window([20000.0, 80000.0, 100000.0], False, comparison=88000.0, basis="window_average")
+        row = _billing_window_row(priced)
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertEqual(row["score"], 0.0)
+        self.assertIn("window average", row["detail"])
+        self.assertNotIn("latest complete month", row["detail"])
 
 
 class RetiredDecommissionedTests(unittest.TestCase):
@@ -1400,7 +1455,7 @@ class BillingWindowSymmetryTests(unittest.TestCase):
         months = [{"month": "2026-09", "cost": 200000.0}, {"month": "2026-10", "cost": 62000.0}, {"month": "2026-11", "cost": 60000.0}]
         # The headline is the latest month, so nothing is overstated. The check still reports the move and
         # still lowers confidence (score 0), but it does not fail the quote.
-        row = _billing_window_row({"months": months, "stable": False, "headline_basis": "latest_complete_month"})
+        row = _billing_window_row({"months": months, "stable": False, "comparison_basis": "latest_complete_month"})
         self.assertTrue(row["passed"])
         self.assertTrue(row["warning"])
         self.assertEqual(row["score"], 0.0)
@@ -1409,7 +1464,7 @@ class BillingWindowSymmetryTests(unittest.TestCase):
     def test_a_fell_back_bill_does_not_fail_integrity_or_the_chat_line(self):
         from quote_checks import integrity_score
         months = [{"month": "2026-09", "cost": 120000.0}, {"month": "2026-10", "cost": 118000.0}, {"month": "2026-11", "cost": 70000.0}]
-        scored = integrity_score({"billing_window": {"months": months, "stable": False, "headline_basis": "latest_complete_month"}})
+        scored = integrity_score({"billing_window": {"months": months, "stable": False, "comparison_basis": "latest_complete_month"}})
         row = next(item for item in scored["checks"] if item["check"] == "Billing window")
         self.assertTrue(row["warning"])
         self.assertNotIn("Billing window", [c["check"] for c in scored["checks"] if c.get("passed") is False])

@@ -7,7 +7,7 @@ description: >-
   through the matching estimator read-back, and Search from local store and the service proxy request logs on the Search estimator sheet (the es3 notebook library behind `--search-notebook`).
   Produces one consolidation PDF at that month, priced as one serverless project per ECH deployment (1:1) with
   the floor kept as a consolidation option: the estimated reduction, annual cost and confidence
-  on page 1, a cost-per-deployment table (every ECH deployment, its bill in the peak month and its serverless
+  on page 1, a cost-per-deployment table (every ECH deployment, its bill in the latest complete month and its serverless
   cost) on page 3, the quote warnings, the sizing inputs, the cost at one project per deployment
   and at the floor (each with a per-deployment or per-project table and a map), a raw bulk ingest page, and an appendix.
   Triggers: diag consolidation, diagnostic bundles, serverless consolidation report,
@@ -48,7 +48,7 @@ Read from the brief: `savings`, `pricing_model`, `quotes`, `fleet`, `contract_ra
 
 State these beside the price when you summarise it: the support tier and where it came from, the support dollars when `support_uplift` is set, that a region's Search traffic is measured together and divided across its deployments by store share when `search_allocation` is set, and what `excluded_from_estimate` leaves out. ECH capacity is billed by plan (`Cloud-<plan>_…` SKUs, no separate support line), so ECH already carries its plan in the rate; whether that matches the estimator's support percentage is not established from billing.
 
-When the scope is unavailable, page 1 compares `ech_recent_months_priced` (`comparison`, `comparison_basis`, `stable`), not the whole-org `ech_recent_months`. `draft` true means the run is not verified.
+When the scope is unavailable, page 1 compares `ech_recent_months_priced` (`comparison`, `comparison_basis`, `stable`), not the whole-org `ech_recent_months`; otherwise it compares `savings.ech_list_mo`, which `comparison_basis` names. `draft` true means the run is not verified.
 
 `method.uncommitted_changes` true means the checkout was dirty. Two runs are comparable only when `method` matches.
 
@@ -71,7 +71,7 @@ Confirm these from the brief. Do not open the sheet.
 - `stale_diagnostic_bundles` in `limits` means the newest bundle zip was more than 30 days old by file date, or the pull fell back to zips on disk. The quote measures the fleet as it was then. Pull fresh bundles before quoting it.
 - `integrity.confidence` is a different question: how much of the price was measured. Give the `band` (High, Moderate, Low) beside the monthly, and name `drivers` when it is not High. A quote can pass every check and still be Moderate. Rate window, Counter age, Rated ingest, Region fidelity, Search regions quoted, Retention basis, Retention month and Billing window are warnings: they do not fail the quote, and `chat_lines` names them on their own line.
 - `ml_eis_carryover.monthly` is the ML-node ECU billed on ECH, carried to the serverless total as an EIS estimate (1 ECU = $1, before support). It is a placeholder, not an estimator read-back. `status` `incomplete` means none was carried and the serverless total is understated.
-- When the billing window is unstable, the comparison is the latest complete month. Do not call it a 3-month average.
+- The ECH figure on the cover is the latest complete month of the priced deployments, stable window or not, and it is the peak only when `savings.ech_peak.at_peak` is true. `ech_recent_months_priced.comparison_basis` names it (`peak_complete_month`, `latest_complete_month`, or `window_average` under `--ech-scope all`). Never call it a 3-month average; the window average is `savings.ech_window_mo`.
 - When no serverless price came back, show the ECH bill and say there is no comparison.
 - Page 1 states the store-weighted average retention across indexes and the whole month written to the estimator. That month is the headline. When a bundle was parsed before store weights existed the mean is one vote per index, `limits` carries `retention_unweighted`, and the notes say it is not store-weighted.
 - When no index age was counted, the sheets take the delete age the bundles measured. When no retention can be ascertained at all there is no month: none is assumed, Observability and Security are not quoted, the Retention month check scores 0 as a warning, Quote present fails, and `limits` carries `retention_month_missing`. Say that no month could be written. `--retention-days` names a month when the customer's retention is known.
