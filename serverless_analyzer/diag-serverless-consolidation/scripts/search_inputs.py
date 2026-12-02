@@ -1,8 +1,10 @@
 """Exact Search workload per region: the proxy logs for search and diagnostics for ingest.
 
 A region's Search project is the Search-classified deployments in that region. Their traffic comes
-from `proxy_logs.search_workload`, queried for exactly those deployment ids, so nothing is scaled by
-a store share. Ingest comes from the diagnostic bundles: bytes/sec is the measured bulk rate, the
+from `proxy_logs.search_workload`, queried for exactly those deployment ids, so the regional rate is
+measured. A region with several Search deployments is read as one workload, so a project that holds
+only some of them takes its share of that rate by store (`project_inputs`, `search_allocation`); a
+project that holds the whole region takes it unscaled. Ingest comes from the diagnostic bundles: bytes/sec is the measured bulk rate, the
 average document is local primary store bytes over primary documents, and the active hours are the
 whole 730-hour month, because a bundle holds counters and no hour-by-hour pattern.
 """
@@ -39,37 +41,107 @@ def search_region_rows(acc: dict) -> dict[str, dict]:
         if (dep.get("solution") or "search") != "search" or not dep.get("deployment_id"):
             continue
         region = region_by_name.get(dep.get("name")) or "unknown region"
-        row = rows.setdefault(region, {"names": [], "ids": [], "daily_raw_gb": 0.0, "store_bytes": 0, "docs_count": 0})
+        row = rows.setdefault(region, {
+            "names": [], "ids": [], "daily_raw_gb": 0.0, "store_bytes": 0, "docs_count": 0,
+            "bulk_counter_bytes": 0, "indexed_docs": 0, "counters_complete": True,
+        })
         row["names"].append(dep["name"])
         row["ids"].append(str(dep["deployment_id"]).lower())
         row["daily_raw_gb"] += float(dep.get("daily_raw_gb") or 0)
         row["store_bytes"] += int(dep.get("store_bytes") or 0)
         row["docs_count"] += int(dep.get("docs_count") or 0)
+        row["bulk_counter_bytes"] += int(dep.get("bulk_counter_bytes") or 0)
+        row["indexed_docs"] += int(dep.get("indexed_docs") or 0)
+        # A deployment that took bulk writes and carries no counters was parsed before they existed. The region's
+        # ratio would then be a ratio over only some of its bulk, so the whole region falls back.
+        if float(dep.get("daily_raw_gb") or 0) > 0 and int(dep.get("indexed_docs") or 0) <= 0:
+            row["counters_complete"] = False
     return rows
 
 
 def ingest_from_diagnostics(row: dict) -> dict:
     """docs/s, average document bytes and active hours from a region's bundles.
 
-    With no measured bulk rate the average document still comes from local store over documents, and
-    docs/s is the NO_BULK_DOCS_PER_SEC floor with `ingest_unmeasured` set. Without store and documents
-    there is nothing to size a document from, and that is refused.
+    docs/s is the measured bulk rate over the average document, so the two have to be the same quantity. The
+    bulk rate is bulk payload bytes as they arrived. The average document is therefore the same payload over the
+    documents it carried: `bulk_counter_bytes` over `indexed_docs`, two lifetime counters of the same indices
+    (`avg_doc_basis` `bulk_counter`). Store over documents is a compressed size and is not that quantity: it
+    stands in only when a region's bundles carry no counters (`avg_doc_basis` `stored_size`), and the run then
+    records `search_docs_rate_from_stored_size`.
+
+    With no measured bulk rate docs/s is the NO_BULK_DOCS_PER_SEC floor with `ingest_unmeasured` set. With neither
+    counters nor store and documents there is nothing to size a document from, and that is refused.
     """
-    if row["docs_count"] <= 0 or row["store_bytes"] <= 0:
+    counters = (
+        row.get("counters_complete", True)
+        and float(row.get("indexed_docs") or 0) > 0
+        and float(row.get("bulk_counter_bytes") or 0) > 0
+    )
+    if counters:
+        avg_doc = float(row["bulk_counter_bytes"]) / float(row["indexed_docs"])
+    elif row.get("docs_count", 0) > 0 and row.get("store_bytes", 0) > 0:
+        avg_doc = row["store_bytes"] / row["docs_count"]
+    else:
         raise ValueError("the diagnostics show no documents to size an average document from")
-    avg_doc = row["store_bytes"] / row["docs_count"]
     bytes_per_sec = row["daily_raw_gb"] * BYTES_PER_GB / SECONDS_PER_DAY
     unmeasured = bytes_per_sec <= 0
     docs_per_sec = NO_BULK_DOCS_PER_SEC if unmeasured else bytes_per_sec / avg_doc
     out = {
         "docs_per_sec": docs_per_sec,
         "avg_doc_bytes": round(avg_doc, 1),
+        "avg_doc_basis": "bulk_counter" if counters else "stored_size",
         "active_hours_mo": ACTIVE_HOURS,
         "bytes_per_sec": round(docs_per_sec * avg_doc if unmeasured else bytes_per_sec, 1),
         "source": NO_BULK_SOURCE if unmeasured else "diagnostics",
     }
     if unmeasured:
         out["ingest_unmeasured"] = True
+    return out
+
+
+# Non-peak traffic more than this share above peak is reported. Peak is a fixed window, so it is a finding about
+# how the workload was labelled, not a price change.
+NONPEAK_EXCEEDS_PEAK_SHARE = 0.20
+
+
+def peak_window_limits(workload: dict | None) -> list[tuple[str, str]]:
+    """(region, detail) for each region whose non-peak QPS is more than 20% above its peak QPS.
+
+    Peak is the weekdays 13:00 to 23:00 UTC window (30% of the month's hours) and everything else is non-peak.
+    A workload that runs overnight, at weekends or in another time zone is busier outside that window, and then the
+    two bands are labelled the wrong way round. The sheet sizes VCU from both figures. This reports it and changes
+    no price.
+    """
+    out = []
+    for region, block in sorted(((workload or {}).get("regions") or {}).items()):
+        search = (block or {}).get("search") or {}
+        peak = (search.get("peak") or {}).get("qps")
+        nonpeak = (search.get("nonpeak") or {}).get("qps")
+        if not peak or not nonpeak or float(peak) <= 0 or float(nonpeak) <= 0:
+            continue
+        ratio = float(nonpeak) / float(peak)
+        if ratio > 1.0 + NONPEAK_EXCEEDS_PEAK_SHARE:
+            out.append((region, (
+                f"Search in {region}: non-peak QPS ({float(nonpeak):,.0f}) is {ratio:.1f} times peak QPS ({float(peak):,.0f}). "
+                "Peak is the fixed window of weekdays 13:00 to 23:00 UTC, so this workload is busier outside it, "
+                "such as overnight, at weekends or in another time zone, and the two bands are labelled the wrong way round. "
+                "The Search sheet sizes VCU from both rates; the price is not changed."
+            )))
+    return out
+
+
+def ingest_basis_limits(workload: dict | None) -> list[tuple[str, str]]:
+    """(region, detail) for each region whose average document is the stored size, not the bulk payload."""
+    out = []
+    for region, block in sorted(((workload or {}).get("regions") or {}).items()):
+        ingest = (block or {}).get("ingest") or {}
+        if ingest.get("avg_doc_basis") == "stored_size" and not ingest.get("ingest_unmeasured"):
+            out.append((region, (
+                f"Search in {region}: its bundles carry no indexing counter, so the average document is the stored size "
+                "(compressed, on disk) and not the bulk payload. docs/s divides the uncompressed bulk rate by it, so it is "
+                "biased by the index's compression ratio. Bytes per second are unaffected; only what the estimator "
+                "prices per document is. Pull fresh bundles to measure it."
+            )))
     return out
 
 
@@ -142,6 +214,7 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
     out.update({
         "search": {"peak": peak, "nonpeak": nonpeak, "idle_pct_hours_mo": idle},
         "ingest": {"docs_per_sec": dps, "avg_doc_bytes": round(bps / dps, 1), "active_hours_mo": ACTIVE_HOURS, "source": "diagnostics",
+                   "avg_doc_basis": "bulk_counter" if all(b["ingest"].get("avg_doc_basis") == "bulk_counter" for b in good) else "stored_size",
                    **({"ingest_unmeasured": True} if any(b["ingest"].get("ingest_unmeasured") for b in good) else {})},
         "window_days": first["window_days"], "window_start": first["window_start"], "window_end": first["window_end"],
         "quote_window_telemetry": _telemetry("complete", first),
@@ -153,6 +226,47 @@ def settings(env: dict) -> tuple[str, str]:
     """PROXY_LOGS_URL and PROXY_LOGS_API_KEY from .env, or the process environment."""
     merged = {k: env.get(k) or os.environ.get(k) for k in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY")}
     return proxy_logs.proxy_settings(merged)
+
+
+def search_allocation(acc: dict) -> dict | None:
+    """How a region's measured Search load is divided across its deployments, or None when nothing is divided.
+
+    The proxy logs are read for a region's Search deployments together, so the regional QPS is measured and the
+    split between deployments is not. `project_inputs` gives each deployment's own sheet its share of the
+    region's Search store. A region with one Search deployment is exact. The share is the only thing a
+    deployment's Search price rests on that was not measured for that deployment.
+    """
+    workload_regions = (acc.get("workload") or {}).get("regions")
+    if not isinstance(workload_regions, dict):
+        return None
+    region_by_name = {
+        d.get("name"): d.get("region")
+        for d in ((acc.get("cloud") or {}).get("by_deployment") or []) if d.get("region")
+    }
+    by_region: dict[str, list[dict]] = defaultdict(list)
+    for dep in (acc.get("solutions") or {}).get("by_deployment") or []:
+        if dep.get("platform") == "serverless" or dep.get("ingest_source") == "unsupported_region":
+            continue
+        if (dep.get("solution") or "search") != "search" or not dep.get("deployment_id"):
+            continue
+        region = region_by_name.get(dep.get("name")) or "unknown region"
+        if (workload_regions.get(region) or {}).get("search"):
+            by_region[region].append({"name": dep.get("name"), "store_bytes": float(dep.get("store_bytes") or 0)})
+    regions = {}
+    for region, deps in by_region.items():
+        total = sum(d["store_bytes"] for d in deps)
+        if len(deps) < 2 or total <= 0:
+            continue
+        regions[region] = {
+            "store_gb": round(total / BYTES_PER_GB, 2),
+            "deployments": [
+                {"name": d["name"], "store_share_pct": round(100 * d["store_bytes"] / total, 1)}
+                for d in sorted(deps, key=lambda d: -d["store_bytes"])
+            ],
+        }
+    if not regions:
+        return None
+    return {"basis": "store_share", "regions": regions}
 
 
 def regional_block(workload: dict | None, region: str) -> dict | None:

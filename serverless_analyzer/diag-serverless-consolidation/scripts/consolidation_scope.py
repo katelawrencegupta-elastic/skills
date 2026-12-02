@@ -27,7 +27,7 @@ from quote_checks import (
 )
 from skill_paths import find_skill
 
-from constants import DAYS_PER_MONTH, ESTIMATE_MONTHS, O11Y_METER_FACTOR
+from constants import DAYS_PER_MONTH, O11Y_METER_FACTOR
 MAX_LOOKBACK_DAYS = 365
 _INGEST_KEYS = (
     "daily_raw_gb", "logs_gb_day", "metrics_gb_day", "siem_gb_day",
@@ -867,9 +867,10 @@ def _deployment_groups(acc: dict, infra: dict | None, months: float) -> list[dic
             if g["daily_raw_gb"]:
                 # Default is one year. --retention-days writes another whole month, measured or not.
                 # With no month ascertained the row carries none, so its sheet is not filled.
-                from diag_inputs import ESTIMATE_MONTHS
-                if (acc.get("meta") or {}).get("retention_month_basis") != "unascertained":
-                    row["retention_months"] = int((acc.get("meta") or {}).get("estimate_months") or ESTIMATE_MONTHS)
+                from diag_inputs import written_month
+                month = written_month(acc.get("meta"))
+                if month is not None:
+                    row["retention_months"] = month
         groups.append(row)
     order = {"search": 0, "observability": 1, "security": 2}
     groups.sort(key=lambda g: (order.get(g["solution"], 9), -g["ech_ecu_mo"]))

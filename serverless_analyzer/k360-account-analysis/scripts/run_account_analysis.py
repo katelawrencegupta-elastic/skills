@@ -280,7 +280,7 @@ def parse_args(argv=None, description: str | None = None):
     ap.add_argument("--allow-nearest-region", action="store_true", help="When the provider default is also absent, price the nearest same-provider region. A region that is not listed is otherwise priced as AWS us-east-1, Azure eastus, or GCP us-east1. Integrity still fails.")
     ap.add_argument("--proxy-days", type=int, default=7, help="Consolidation only: complete UTC days of service proxy request logs to read for Search QPS, complexity and hour shares (default 7)")
     ap.add_argument("--search-notebook", action="store_true", help="Price Search with the es3-estimator notebook library instead of the Search estimator sheet (the default)")
-    ap.add_argument("--support", default=None, help="Support tier written to the serverless estimators: Standard, Gold, Platinum or Enterprise (Limited, Base, Enhanced and Premium also work). Default Premium, which the estimator prices as Enterprise (15%%). It is not read from the account.")
+    ap.add_argument("--support", default=None, type=lambda v: str(v).strip().title(), choices=["Enterprise", "Premium", "Standard"], help="Support on the serverless estimate: Enterprise (15%%, the default; Premium is the same) or Standard (none). Serverless adds Enterprise support only, so Gold and Platinum are not accepted.")
     args = ap.parse_args(argv)
     if not 1 <= int(args.lookback_days) <= 365:
         ap.error("--lookback-days must be from 1 to 365")
@@ -347,7 +347,7 @@ def auto_exclude_monitoring(args, env: dict, org: dict, acc: dict) -> list[str]:
     names = monitoring_names(d.get("name") for d in rows if d.get("platform") != "serverless")
     if not names:
         return []
-    ids, unresolved = ids_for_names(names, load_id_to_name(args, env, org, None, names))
+    ids, unresolved = ids_for_names(names, load_id_to_name(args, env, org, None, names), org.get("deployment_ids"))
     if unresolved:
         print(f"WARN: no deployment id for monitoring cluster(s) {', '.join(unresolved)}: they are left out of billing and the plan, but a bundle on disk for them is not skipped. Pass --exclude-deployment <id> to be sure.", file=sys.stderr)
     merged = list(getattr(args, "exclude_ids", None) or [])
@@ -471,7 +471,8 @@ def prepare_account(args):
         from exclusions import apply_exclusions, run_key_suffix
         excluded = args.excluded = resolve_excluded(args, env, org, exclude_ids or [])
         # A monitoring cluster with no resolvable id is still removed, by name.
-        have = {e["name"] for e in excluded}
+        label_by_id = {str(i).lower(): label for label, i in (org.get("deployment_ids") or {}).items()}
+        have = {e["name"] for e in excluded} | {label_by_id.get(str(e.get("id") or "").lower()) for e in excluded}
         excluded += [{"id": None, "name": n, "reason": "monitoring cluster"} for n in auto_names if n not in have]
         for e in excluded:
             if e["name"] in auto_names:

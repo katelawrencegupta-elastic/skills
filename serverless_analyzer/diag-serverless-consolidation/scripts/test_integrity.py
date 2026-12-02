@@ -45,6 +45,325 @@ def _cover_pages(html: str) -> str:
     return "<section class='sec newpage'>".join([parts[0], *wanted])
 
 
+class SearchRegionsQuotedWeightTests(unittest.TestCase):
+    """A Search region with no read-back is part of the fleet the quote does not represent."""
+
+    BASE = [
+        {"check": "Retention month", "score": 1.0, "passed": True},
+        {"check": "Retention basis", "score": 1.0, "passed": True},
+        {"check": "Bundle coverage", "score": 1.0, "passed": True},
+        {"check": "Priced share", "score": 1.0, "passed": True},
+        {"check": "Search EIS data", "score": 1.0, "passed": True},
+    ]
+
+    def regions(self, quoted_gb, left_out_gb):
+        from quote_checks import _search_regions_row
+        return _search_regions_row([
+            {"region": "aws-us-east-1", "kind": "quoted", "stored_gb": quoted_gb},
+            {"region": "aws-eu-west-1", "kind": "unquoted", "stored_gb": left_out_gb},
+        ])
+
+    def test_the_check_is_weighted_with_the_other_coverage_checks(self):
+        from constants import CONFIDENCE_WEIGHTS
+        self.assertEqual(CONFIDENCE_WEIGHTS["Search regions quoted"], CONFIDENCE_WEIGHTS["Bundle coverage"])
+
+    def test_an_unquoted_region_lowers_the_score_and_is_named_as_a_driver(self):
+        from quote_checks import confidence
+        before = confidence(self.BASE)
+        row = self.regions(quoted_gb=200.0, left_out_gb=400.0)   # a third of the Search store was quoted
+        self.assertAlmostEqual(row["score"], 1 / 3, places=3)
+        after = confidence(self.BASE + [row])
+        self.assertLess(after["score"], before["score"])
+        driver = next(d for d in after["drivers"] if d["check"] == "Search regions quoted")
+        self.assertEqual(driver["weight"], 3)
+        self.assertGreater(driver["cost"], 0)
+        self.assertEqual(after["checks_counted"], before["checks_counted"] + 1)
+
+    def test_one_region_or_every_region_quoted_changes_nothing(self):
+        from quote_checks import _search_regions_row, confidence
+        row = _search_regions_row([{"region": "aws-us-east-1", "kind": "quoted", "stored_gb": 100.0}])
+        self.assertIsNone(row["score"])
+        self.assertEqual(confidence(self.BASE + [row]), confidence(self.BASE))
+
+    def test_it_still_warns_and_never_fails_the_quote(self):
+        row = self.regions(quoted_gb=200.0, left_out_gb=400.0)
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+
+
+class ExcludedChargesTests(unittest.TestCase):
+    """The serverless estimate leaves some charges out, and the ECH bill carries them. Say so beside the headline."""
+
+    NAMES = ("data transfer out", "cross-project search", "Private Link")
+
+    def built(self):
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        acc["consolidation"] = build_consolidation(acc, None)
+        return acc
+
+    def test_one_list_names_what_the_estimate_leaves_out(self):
+        from constants import EXCLUDED_FROM_ESTIMATE
+        self.assertEqual(tuple(EXCLUDED_FROM_ESTIMATE), self.NAMES)
+        from run_consolidation import consolidation_brief
+        self.assertEqual(tuple(consolidation_brief(self.built())["excluded_from_estimate"]), self.NAMES)
+
+    def test_a_priced_quote_carries_the_limit_once_with_every_name(self):
+        acc = self.built()
+        limits = [row for row in acc["sizing"]["diagnostics"]["estimation_limits"] if row.get("code") == "charges_not_in_estimate"]
+        self.assertEqual(len(limits), 1)
+        self.assertEqual(limits[0]["severity"], "medium")
+        for name in self.NAMES:
+            self.assertIn(name, limits[0]["detail"])
+        self.assertIn("ECH", limits[0]["detail"])
+        from consolidation import note_excluded_charges
+        sz = acc["sizing"]
+        self.assertFalse(note_excluded_charges(sz, priced=True))         # already there: not added twice
+        self.assertEqual(len([r for r in sz["diagnostics"]["estimation_limits"] if r.get("code") == "charges_not_in_estimate"]), 1)
+
+    def test_a_quote_with_no_price_has_nothing_to_qualify(self):
+        from consolidation import note_excluded_charges
+        sz = {}
+        self.assertFalse(note_excluded_charges(sz, priced=False))
+        self.assertEqual((sz.get("diagnostics") or {}).get("estimation_limits") or [], [])
+
+    def test_the_consolidation_records_the_list_for_the_renderer(self):
+        self.assertEqual(tuple(self.built()["consolidation"]["excluded_from_estimate"]), self.NAMES)
+
+    def test_the_cover_says_so_between_the_headline_and_the_next_page(self):
+        html = render_consolidation_html(self.built())
+        start = html.index("<div class='cover")
+        end = html.index("<section class='sec newpage'>", start)
+        cover = html[start:end]
+        self.assertIn("Not in the serverless estimate", cover)
+        for name in self.NAMES:
+            self.assertIn(name, cover)
+
+    def test_a_report_with_no_list_shows_no_callout(self):
+        acc = self.built()
+        acc["consolidation"].pop("excluded_from_estimate")
+        self.assertNotIn("Not in the serverless estimate", render_consolidation_html(acc))
+
+
+class FailedIntegrityIsDraftTests(unittest.TestCase):
+    """A quote that fails its own checks is not verified. It carries the DRAFT stamp the way a dirty tree does."""
+
+    def account(self, passed=True, dirty=False, draft=False):
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        acc["consolidation"] = build_consolidation(acc, None)
+        acc["consolidation"]["integrity"]["passed"] = passed
+        meta = acc.setdefault("meta", {})
+        meta["draft"] = draft
+        meta["method"] = {"commit": "abc1234", "uncommitted_changes": dirty}
+        return acc
+
+    def brief(self, acc):
+        from run_consolidation import consolidation_brief
+        return consolidation_brief(acc)
+
+    def test_a_failed_integrity_check_makes_the_brief_a_draft_and_says_why(self):
+        brief = self.brief(self.account(passed=False))
+        self.assertTrue(brief["draft"])
+        self.assertEqual(brief["draft_reasons"], ["integrity failed"])
+
+    def test_a_passing_quote_on_a_clean_tree_is_not_a_draft(self):
+        brief = self.brief(self.account(passed=True))
+        self.assertFalse(brief["draft"])
+        self.assertEqual(brief["draft_reasons"], [])
+
+    def test_every_reason_a_quote_is_a_draft_is_named(self):
+        brief = self.brief(self.account(passed=False, dirty=True, draft=True))
+        self.assertEqual(brief["draft_reasons"], ["uncommitted changes", "partial run", "integrity failed"])
+        self.assertTrue(self.brief(self.account(passed=True, draft=True))["draft"])         # the partial-run path is unchanged
+        only_dirty = self.brief(self.account(passed=True, dirty=True))
+        self.assertEqual(only_dirty["draft_reasons"], ["uncommitted changes"])
+
+    def test_the_report_is_stamped_draft_when_integrity_failed_and_only_then(self):
+        import re
+        stamped = lambda acc: bool(re.search(r"<body class='[^']*\bdraft\b", render_consolidation_html(acc)))
+        self.assertTrue(stamped(self.account(passed=False)))
+        self.assertFalse(stamped(self.account(passed=True)))
+        self.assertTrue(stamped(self.account(passed=True, dirty=True)))
+
+    def test_the_chat_says_not_verified_for_a_failed_integrity_check(self):
+        from run_consolidation import chat_lines
+        lines = chat_lines(self.brief(self.account(passed=False)))
+        self.assertIn("not verified", " ".join(lines).lower())
+
+
+class RetentionAppliesTests(unittest.TestCase):
+    """Retention sets the Observability and Security estimators' ladder. Search disk is not scaled by it."""
+
+    def rows(self, *specs):
+        return [{"name": f"d{i}", "solution": sol, "platform": plat, "daily_raw_gb": gb} for i, (sol, plat, gb) in enumerate(specs)]
+
+    def test_only_observability_or_security_bulk_makes_retention_apply(self):
+        from diag_inputs import retention_applies
+        self.assertTrue(retention_applies(self.rows(("observability", "ech", 5.0))))
+        self.assertTrue(retention_applies(self.rows(("security", "ech", 0.5), ("search", "ech", 9.0))))
+        self.assertFalse(retention_applies(self.rows(("search", "ech", 18.3))))
+        self.assertFalse(retention_applies(self.rows(("observability", "serverless", 5.0))))
+        self.assertFalse(retention_applies(self.rows(("observability", "ech", 0.0))))
+        self.assertFalse(retention_applies([]))
+        self.assertFalse(retention_applies(None))
+
+    def test_the_basis_check_is_not_applicable_when_retention_does_not_apply(self):
+        from quote_checks import _retention_row
+        coverage = {"bulk_gb_day": 18.32, "retention_policy_bulk_gb_day": 0.0}
+        self.assertFalse(_retention_row(coverage)["passed"] is None)             # applies by default: scored, as before
+        row = _retention_row(coverage, applies=False)
+        self.assertIsNone(row["score"])
+        self.assertIsNone(row["passed"])
+        self.assertNotIn("warning", row)
+        self.assertIn("Search", row["detail"])
+
+    def test_the_month_check_is_not_applicable_when_retention_does_not_apply(self):
+        from quote_checks import _retention_month_row
+        scored = _retention_month_row({"has_bulk": True, "months": None})
+        self.assertEqual(scored["score"], 0.0)                                   # unchanged when it applies
+        self.assertTrue(scored["warning"])
+        row = _retention_month_row({"has_bulk": True, "months": None, "applies": False})
+        self.assertIsNone(row["score"])
+        self.assertNotIn("warning", row)
+
+    def test_a_search_only_fleet_loses_the_retention_drivers_and_gains_confidence(self):
+        from quote_checks import confidence, integrity_score
+        facts = {
+            "coverage": {"bulk_gb_day": 18.32, "retention_policy_bulk_gb_day": 0.0},
+            "retention_month": {"has_bulk": True, "months": None, "applies": True},
+        }
+        applies = integrity_score(facts)
+        facts["retention_month"] = {**facts["retention_month"], "applies": False}
+        not_applies = integrity_score(facts)
+        names = lambda block: [d["check"] for d in block["confidence"].get("drivers") or []]
+        self.assertIn("Retention basis", names(applies))
+        self.assertNotIn("Retention basis", names(not_applies))
+        self.assertNotIn("Retention month", names(not_applies))
+        self.assertNotIn("Retention basis", [c["check"] for c in not_applies["checks"] if c.get("warning")])
+
+    def test_the_fixtures_follow_what_they_have(self):
+        from fixture_loader import load_case
+        results = {}
+        for name in ("ref-a", "ref-b"):
+            account, infra = load_case(name)
+            cons = build_consolidation(account, infra)
+            results[name] = {c["check"]: c["score"] for c in cons["integrity"]["checks"] if c["check"].startswith("Retention")}
+        self.assertEqual(results["ref-a"], {"Retention basis": None, "Retention month": None})   # Search only
+        self.assertIsNotNone(results["ref-b"]["Retention basis"])                              # Observability and Search
+
+
+class WrittenMonthTests(unittest.TestCase):
+    """The written month is `meta.estimate_months` or nothing. No default month stands in for it."""
+
+    def test_a_recorded_month_is_the_month(self):
+        from diag_inputs import written_month
+        self.assertEqual(written_month({"estimate_months": 6, "retention_month_basis": "index_average"}), 6)
+        self.assertEqual(written_month({"estimate_months": 12.0}), 12)
+
+    def test_no_month_recorded_is_none_and_not_twelve(self):
+        from diag_inputs import written_month
+        for meta in (None, {}, {"estimate_months": None}, {"estimate_months": 0}, {"estimate_months": True}, {"estimate_months": "6"}):
+            self.assertIsNone(written_month(meta), meta)
+
+    def test_an_unascertained_basis_is_none_whatever_else_is_recorded(self):
+        from diag_inputs import written_month
+        self.assertIsNone(written_month({"estimate_months": 12, "retention_month_basis": "unascertained"}))
+
+    def test_the_run_does_not_borrow_the_k360_backup_month(self):
+        import argparse
+        from run_consolidation import _written_months
+        args = argparse.Namespace(estimate_months=12)       # the K360 backup's own default
+        self.assertIsNone(_written_months({"meta": {"retention_month_basis": "index_average"}}, args))
+        self.assertEqual(_written_months({"meta": {"estimate_months": 5}}, args), 5)
+
+    def test_the_brief_and_the_plan_carry_no_month_when_none_was_recorded(self):
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        acc["meta"].pop("estimate_months", None)
+        acc["meta"]["retention_month_basis"] = "index_average"
+        cons = build_consolidation(acc, None)
+        self.assertIsNone(cons["estimate_months"])
+        self.assertNotIn(12, [g.get("retention_months") for g in (cons.get("per_cluster_plan") or {}).get("rows") or []])
+
+
+class SensitivityBaselineTests(unittest.TestCase):
+    """The fleet sensitivity starts from the dollar the cover prints, not from the floor."""
+
+    def build(self, whole=True):
+        acc = _quote_account(g28=10, e73=0)
+        _stamp_reconciled_billing(acc)
+        acc["sizing"]["quote_options"] = {"ech_scope": "all", "keep_serverless_spend": True, "min_priced_ecu_pct": 90, "unmeasured": "exclude"}
+        second = {"names": ["b"], "solution": "security", "region": "", "monthly": 40 if whole else None, "annual_year1": 480, "annual_steady_state": 480, "bulk_gb_day": 4}
+        acc["sizing"]["deployment_plan"] = {"bars": [
+            {"label": "Ceiling", "projects": 4, "monthly": 100, "groups": [
+                {"names": ["a"], "solution": "observability", "region": "", "monthly": 60, "annual_year1": 720, "annual_steady_state": 720, "bulk_gb_day": 10},
+                second,
+            ]},
+            {"label": "Floor", "projects": 1, "monthly": 400},
+        ]}
+        return build_consolidation(acc, None)
+
+    def baseline(self, cons):
+        return next(r for r in cons["sensitivity"]["fleet"] if "estimator basis" in r["scenario"])
+
+    def test_the_baseline_row_is_the_one_to_one_headline(self):
+        cons = self.build()
+        self.assertEqual(cons["pricing_model"]["model"], "1to1")
+        floor = cons["pricing_model"]["floor"]["serverless_mo"]
+        self.assertNotEqual(cons["savings"]["serverless_mo"], floor)          # the two differ, so the test means something
+        row = self.baseline(cons)
+        self.assertEqual(row["scale"], 1.0)
+        self.assertEqual(row["serverless_mo"], cons["savings"]["serverless_mo"])
+
+    def test_every_row_says_which_headline_it_scales(self):
+        cons = self.build()
+        self.assertTrue(all(r["basis"] == "1to1" for r in cons["sensitivity"]["fleet"]))
+
+    def test_the_floor_headline_is_unchanged(self):
+        cons = self.build(whole=False)      # a ceiling project with bulk and no price: the headline stays the floor
+        self.assertEqual(cons["pricing_model"]["model"], "floor")
+        row = self.baseline(cons)
+        self.assertEqual(row["serverless_mo"], cons["savings"]["serverless_mo"])
+        self.assertTrue(all(r["basis"] == "floor" for r in cons["sensitivity"]["fleet"]))
+
+
+class EstimatorMonotoneUnderOneToOneTests(unittest.TestCase):
+    """A floor that prices above the 1:1 ceiling is a warning when the headline is the ceiling."""
+
+    RISING = [{"label": "Ceiling", "projects": 8, "monthly": 1000}, {"label": "Floor", "projects": 2, "monthly": 1200}]
+    ONE_TO_ONE = {"applies": True, "model": "1to1"}
+    FLOOR = {"applies": False, "model": "floor", "reason": "a project had no price"}
+
+    def test_a_rise_is_a_warning_when_the_headline_is_the_ceiling(self):
+        from quote_checks import _plan_row
+        row = _plan_row(self.RISING, self.ONE_TO_ONE)
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertLess(row["score"], 1.0)
+        self.assertIn("Floor (2 projects) $1,200 is above Ceiling (8 projects) $1,000", row["detail"])
+        self.assertIn("does not use", row["detail"])
+
+    def test_a_rise_still_blocks_when_the_headline_is_the_floor_or_unknown(self):
+        from quote_checks import _plan_row
+        self.assertFalse(_plan_row(self.RISING, self.FLOOR)["passed"])
+        self.assertFalse(_plan_row(self.RISING, None)["passed"])
+        self.assertFalse(_plan_row(self.RISING)["passed"])
+        self.assertNotIn("warning", _plan_row(self.RISING, self.FLOOR))
+
+    def test_a_flat_plan_is_unchanged_under_either_headline(self):
+        from quote_checks import _plan_row
+        flat = [{"label": "Ceiling", "projects": 8, "monthly": 1000}, {"label": "Floor", "projects": 2, "monthly": 900}]
+        for facts in (self.ONE_TO_ONE, self.FLOOR, None):
+            row = _plan_row(flat, facts)
+            self.assertEqual((row["score"], row["passed"]), (1.0, True))
+            self.assertNotIn("warning", row)
+
+    def test_the_score_passes_the_quote_and_lists_the_warning(self):
+        from quote_checks import integrity_score
+        scored = integrity_score({"plan": self.RISING, "headline_basis": self.ONE_TO_ONE})
+        row = next(c for c in scored["checks"] if c["check"] == "Estimator monotone")
+        self.assertTrue(row["passed"] and row["warning"])
+        self.assertNotIn("Estimator monotone", [c["check"] for c in scored["checks"] if c.get("passed") is False])
+
+
 class EstimatorMonotoneTests(unittest.TestCase):
     def test_a_rising_step_fails_the_quote_and_leaves_the_readback(self):
         from quote_checks import _plan_row
@@ -60,7 +379,7 @@ class EstimatorMonotoneTests(unittest.TestCase):
         self.assertTrue(_plan_row([{"label": "a", "projects": 2, "monthly": 100}, {"label": "b", "projects": 1, "monthly": 106}])["passed"])
         self.assertIsNone(_plan_row([{"label": "a", "projects": 1, "monthly": 100}])["score"])
 
-    def test_the_check_is_in_the_integrity_score(self):
+    def test_a_floor_above_the_one_to_one_ceiling_is_a_warning_in_the_score(self):
         acc = _quote_account(g28=10, e73=0)
         _stamp_reconciled_billing(acc)
         acc["sizing"]["quote_options"] = {"ech_scope": "all", "keep_serverless_spend": True, "min_priced_ecu_pct": 90, "unmeasured": "exclude"}
@@ -73,8 +392,11 @@ class EstimatorMonotoneTests(unittest.TestCase):
         ]}
         cons = build_consolidation(acc, None)
         row = next(r for r in cons["integrity"]["checks"] if r["check"] == "Estimator monotone")
-        self.assertFalse(row["passed"])
-        self.assertFalse(cons["integrity"]["passed"])
+        # The headline is the 1:1 ceiling, which the floor does not use, so a floor above it is a warning.
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        failed = [r["check"] for r in cons["integrity"]["checks"] if r.get("passed") is False]
+        self.assertNotIn("Estimator monotone", failed)
         self.assertEqual(cons["pricing_model"]["floor"]["serverless_mo"], 180)     # the read-back is still the dollar
         self.assertEqual(cons["pricing_model"]["model"], "1to1")
         self.assertEqual(cons["savings"]["serverless_mo"], 100)     # the headline is the one-project-per-deployment ceiling
@@ -435,7 +757,7 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_diagnostic_fields_override_conflicting_tracker_measurements_and_record_sources(self):
         acc = {
             "solutions": {"by_deployment": [{
-                "name": "measured", "platform": "ech", "solution": "observability",
+                "name": "measured", "id": "c" * 32, "platform": "ech", "solution": "observability",
                 "gb": 999, "daily_raw_gb": 888, "retention_days": 777,
                 "logs_gb_day": 300, "metrics_gb_day": 400, "ecu": 120,
             }], "totals": {"observability": {}, "security": {}, "search": {}}},
@@ -444,7 +766,7 @@ class ReviewRegressionTests(unittest.TestCase):
             "ecu": {"total_lookback": 456},
             "workload": {"ingest": {"docs_per_sec": 7}},
         }
-        row = {"name": "measured", "store_gb": 12, "bulk_gb_day": 2, "retention_days": 30,
+        row = {"name": "measured", "id": "c" * 32, "store_gb": 12, "bulk_gb_day": 2, "retention_days": 30,
                "retention_days_metrics": 10, "retention_index_count": 40, "retention_index_days_sum": 1200.0,
                "retention_index_age_bytes": 30 * 12e9, "retention_index_bytes": 12e9,
                "bulk_mix": {"logs": 1.0, "k8s_logs": 0.2, "metrics": 0.5, "traces": 0.5}}
@@ -1409,6 +1731,31 @@ class ChatContractTests(unittest.TestCase):
 
     def test_a_passing_quote_still_gives_the_price(self):
         self.assertEqual(self._lines()[0], "Serverless $250/mo")
+
+
+class SupportBriefTests(unittest.TestCase):
+    DRIVERS = {"tier": "Platinum", "pct": 0.10, "gap_mo": 22000.0, "uplift_mo": 4800.0, "drivers": [{"name": "x"}]}
+
+    def test_the_chat_names_the_support_share_when_it_drives_a_gap(self):
+        from run_consolidation import chat_lines
+        brief = {"savings": {"serverless_mo": 100}, "integrity": {"passed": True}, "method": {},
+                 "support_uplift": self.DRIVERS, "support_tier_source": "K360 plan"}
+        lines = chat_lines(brief)
+        self.assertTrue(any(line.startswith("Support: Platinum at 10% is $4,800/mo of the $22,000/mo") and "K360 plan" in line for line in lines))
+        self.assertLessEqual(len(lines), 6)
+        self.assertFalse(any(line.startswith("Support:") for line in chat_lines(dict(brief, support_uplift=None))))
+
+    def test_the_brief_carries_the_tier_the_allocation_and_the_exclusions(self):
+        from run_consolidation import consolidation_brief
+        acc = {"sizing": {"support_tier": "Platinum", "support_tier_source": "K360 plan"},
+               "consolidation": {"search_allocation": {"basis": "store_share", "regions": {}}}}
+        brief = consolidation_brief(acc)
+        self.assertEqual(brief["support_tier"], "Platinum")
+        self.assertEqual(brief["support_tier_source"], "K360 plan")
+        self.assertEqual(brief["search_allocation"]["basis"], "store_share")
+        self.assertIn("Private Link", brief["excluded_from_estimate"])
+        acc["sizing"]["support_tier_set"] = True
+        self.assertEqual(consolidation_brief(acc)["support_tier_source"], "--support")
 
 
 if __name__ == "__main__":

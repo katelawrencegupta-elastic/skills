@@ -479,6 +479,176 @@ class SeriesRateTests(unittest.TestCase):
         self.assertEqual(ingest_kind("orders-000007"), "logs")
 
 
+class DeploymentIdMatchTests(unittest.TestCase):
+    """Bundles are matched on the deployment id. A name is not unique, so two deployments can share one."""
+
+    A = "a" * 32
+    B = "b" * 32
+
+    def account(self, deps):
+        """deps: (label, id or None). The labels are what the org report keys a deployment by."""
+        return {
+            "deployments": {"active": {"month": "2026-10", "names": [label for label, _id in deps]}},
+            "cloud": {"by_deployment": [{"name": label, "provider": "AWS", "region": "us-east-1"} for label, _id in deps]},
+            "solutions": {"by_deployment": [
+                {"name": label, "id": dep_id, "solution": "observability", "platform": "ech", "gb": 10, "ecu": 1}
+                for label, dep_id in deps
+            ], "totals": {}},
+            "sizing": {"consolidated": {}}, "storage": {},
+        }
+
+    def row(self, name, dep_id, bulk):
+        return {"name": name, "id": dep_id, "bulk_gb_day": bulk, "store_gb": 10.0, "retention_days": 30}
+
+    def apply(self, deps, rows):
+        from diag_account import apply_diagnostics
+        out = apply_diagnostics(self.account(deps), rows, {label for label, _id in deps})
+        by = {d["name"]: d for d in out["solutions"]["by_deployment"]}
+        return out, by
+
+    def test_two_deployments_with_one_name_each_get_their_own_bundle(self):
+        out, by = self.apply(
+            [("prod [aaaaaaaa]", self.A), ("prod [bbbbbbbb]", self.B)],
+            [self.row("prod", self.A, 5.0), self.row("prod", self.B, 7.0)],
+        )
+        self.assertEqual(by["prod [aaaaaaaa]"]["daily_raw_gb"], 5.0)
+        self.assertEqual(by["prod [bbbbbbbb]"]["daily_raw_gb"], 7.0)
+        self.assertEqual(by["prod [aaaaaaaa]"]["deployment_id"], self.A)
+        self.assertEqual(by["prod [bbbbbbbb]"]["deployment_id"], self.B)
+        diag = out["sizing"]["diagnostics"]
+        self.assertEqual(diag["unmatched_diagnostics"], [])
+        self.assertNotIn("duplicate_deployment_names", [row.get("code") for row in diag["estimation_limits"]])
+
+    def test_a_bundle_with_the_same_name_and_another_id_is_not_this_deployments(self):
+        out, by = self.apply([("prod", self.A)], [self.row("prod", self.B, 9.0)])
+        self.assertNotEqual(by["prod"].get("ingest_source"), "diagnostics")
+        self.assertEqual(out["sizing"]["diagnostics"]["unmatched_diagnostics"], ["prod"])
+
+    def test_a_bundle_that_carries_no_id_is_matched_on_its_name(self):
+        out, by = self.apply([("prod", self.A)], [{"name": "prod", "bulk_gb_day": 4.0, "store_gb": 10.0, "retention_days": 30}])
+        self.assertEqual(by["prod"]["daily_raw_gb"], 4.0)
+
+    def test_a_report_with_no_deployment_ids_still_matches_on_the_name(self):
+        out, by = self.apply([("prod", None)], [self.row("prod", self.A, 6.0)])
+        self.assertEqual(by["prod"]["daily_raw_gb"], 6.0)
+
+    def test_each_bundle_is_counted_once_in_the_store_total(self):
+        out, _by = self.apply(
+            [("prod [aaaaaaaa]", self.A), ("prod [bbbbbbbb]", self.B)],
+            [self.row("prod", self.A, 5.0), self.row("prod", self.B, 7.0)],
+        )
+        self.assertEqual(out["sizing"]["diagnostics"]["store_gb"], 20.0)
+
+    def test_a_report_grouped_on_the_name_says_so(self):
+        out, _by = self.apply([("prod", None)], [self.row("prod", self.A, 6.0)])
+        codes = [row.get("code") for row in out["sizing"]["diagnostics"]["estimation_limits"]]
+        self.assertIn("deployment_key_is_name", codes)
+        out, _by = self.apply([("prod", self.A)], [self.row("prod", self.A, 6.0)])
+        self.assertNotIn("deployment_key_is_name", [row.get("code") for row in out["sizing"]["diagnostics"]["estimation_limits"]])
+
+
+class RetentionLimitsFollowTheSolutionTests(unittest.TestCase):
+    """A retention month matters only where an Observability or Security sheet is written."""
+
+    ID = "a" * 32
+
+    def apply(self, solution):
+        from diag_account import apply_diagnostics
+        acc = {
+            "deployments": {"active": {"month": "2026-10", "names": ["prod"]}},
+            "cloud": {"by_deployment": [{"name": "prod", "provider": "AWS", "region": "us-east-1"}]},
+            "solutions": {"by_deployment": [{"name": "prod", "id": self.ID, "solution": solution, "platform": "ech", "gb": 10, "ecu": 1}], "totals": {}},
+            "sizing": {"consolidated": {}}, "storage": {},
+        }
+        # Bulk, and no index with a retention age and no measured delete age: no month can be ascertained.
+        row = {"name": "prod", "id": self.ID, "bulk_gb_day": 5.0, "store_gb": 10.0}
+        out = apply_diagnostics(acc, [row], {"prod"})
+        diag = out["sizing"]["diagnostics"]
+        return [lim["code"] for lim in diag["estimation_limits"]], " ".join(diag.get("notes") or []) + " " + " ".join(out.get("notes") or [])
+
+    def test_a_search_only_fleet_has_no_retention_limit_or_note(self):
+        codes, notes = self.apply("search")
+        self.assertEqual([c for c in codes if c.startswith("retention")], [])
+        self.assertNotIn("no retention month could be written", notes)
+        self.assertNotIn("retention average", notes)
+
+    def test_an_observability_fleet_with_no_ascertainable_month_still_says_so(self):
+        codes, notes = self.apply("observability")
+        self.assertIn("retention_month_missing", codes)
+
+
+class AccountAnalysisCarriesTheIdTests(unittest.TestCase):
+    """The org report's deployment id has to reach the rows this skill matches bundles on."""
+
+    ORG = {
+        "deployments": {"items": [
+            {"name": "prod [aaaaaaaa]", "id": "a" * 32, "ecu": 10.0, "version": "8.15.0", "template": "x", "platform": "ech"},
+            {"name": "prod [bbbbbbbb]", "id": "b" * 32, "ecu": 5.0, "version": "8.15.0", "template": "x", "platform": "ech"},
+        ]},
+        "storage": {"by_deployment": []},
+    }
+
+    def test_each_solution_row_carries_its_deployment_id(self):
+        import _test_support  # noqa: F401  (puts the account-analysis scripts on the path)
+        import analyze
+        rows = analyze.solutions_section(self.ORG, None)["by_deployment"]
+        self.assertEqual({r["name"]: r["id"] for r in rows}, {"prod [aaaaaaaa]": "a" * 32, "prod [bbbbbbbb]": "b" * 32})
+
+    def test_the_stamp_reaches_the_account_meta(self):
+        import _test_support  # noqa: F401
+        import analyze
+        self.assertEqual(analyze.deployment_key_of({"deployment_key": "id"}), "id")
+        self.assertEqual(analyze.deployment_key_of({}), "name")      # a report fetched before the stamp was grouped on the name
+
+
+class BulkCounterTests(unittest.TestCase):
+    """The bulk bytes and the indexed documents of the same indices, for Search's average document."""
+
+    CAPTURED = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    DAY = 86_400_000
+
+    def bundle(self, tmp: Path, indices: dict) -> Path:
+        """indices: name -> dict(store, bulk, docs, indexed)."""
+        now = int(self.CAPTURED.timestamp() * 1000)
+        def primaries(spec):
+            body = {"store": {"size_in_bytes": spec["store"]}, "bulk": {"total_size_in_bytes": spec.get("bulk", 0)},
+                    "docs": {"count": spec.get("docs", 0)}}
+            if "indexed" in spec:
+                body["indexing"] = {"index_total": spec["indexed"]}
+            return {"primaries": body}
+        stats = {"indices": {n: primaries(spec) for n, spec in indices.items()}}
+        state = {"metadata": {"indices": {n: {"settings": {"index": {"creation_date": str(now - 10 * self.DAY)}}} for n in indices}}}
+        path = tmp / "a__1.zip"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("diag/indices_stats.json", json.dumps(stats))
+            z.writestr("diag/cluster_state.json", json.dumps(state))
+            z.writestr("diag/nodes_stats.json", json.dumps({"nodes": {"n1": {"timestamp": now, "jvm": {"uptime_in_millis": 30 * self.DAY}, "indices": {"bulk": {"total_size_in_bytes": 1}}}}}))
+            z.writestr("diag/commercial/ilm_explain.json", json.dumps({"indices": {}}))
+            z.writestr("diag/commercial/ilm_policies.json", json.dumps({}))
+        return path
+
+    def test_the_counters_cover_user_indices_that_took_bulk_and_were_counted(self):
+        from admin_diags import analyze_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.bundle(Path(tmp), {
+                "a": dict(store=1_000_000_000, bulk=400_000_000, docs=1_000_000, indexed=2_000_000),
+                "b": dict(store=1_000_000_000, bulk=600_000_000, docs=1_000_000, indexed=3_000_000),
+                ".kibana_1": dict(store=100_000_000, bulk=500_000_000, docs=10, indexed=5_000_000),   # system index
+                "idle": dict(store=1_000_000_000, bulk=0, docs=1_000_000, indexed=7_000_000),          # took no bulk
+                "uncounted": dict(store=1_000_000_000, bulk=300_000_000, docs=1_000_000),              # no indexing block
+            })
+            row = analyze_bundle(path, captured=self.CAPTURED)
+        self.assertEqual(row["bulk_counter_bytes"], 1_000_000_000)
+        self.assertEqual(row["indexed_docs"], 5_000_000)
+
+    def test_no_counters_is_zero_not_missing(self):
+        from admin_diags import analyze_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.bundle(Path(tmp), {"a": dict(store=1_000_000_000, bulk=400_000_000, docs=1_000_000)})
+            row = analyze_bundle(path, captured=self.CAPTURED)
+        self.assertEqual((row["bulk_counter_bytes"], row["indexed_docs"]), (0, 0))
+
+
 class RetentionAndRestartTests(unittest.TestCase):
     """Store with no delete policy is priced at 30 days. A restarted shard is flagged, not corrected."""
 
@@ -1194,6 +1364,32 @@ class RolloverLifetimeTests(unittest.TestCase):
         self.assertAlmostEqual(row["retention_days"], 10.0, places=3)            # a floor, not a measurement
         self.assertAlmostEqual(row["retention_rollover_days"], 0.0, places=3)
         self.assertEqual(row["retention_rollover_unknown_bytes"], self.GB)
+
+    def _undated_stream(self, *, hot=None):
+        """Two generations of one ILM data stream whose creation and rollover dates the bundle did not record."""
+        names = [".ds-logs-app-000001", ".ds-logs-app-000002"]
+        phases = {"delete": {"min_age": "10d"}}
+        if hot is not None:
+            phases["hot"] = {"actions": {"rollover": {"max_age": hot}}}
+        return {
+            "diag/nodes_stats.json": self.NODE,
+            "diag/commercial/data_stream.json": {"data_streams": [{"name": "logs-app", "indices": [{"index_name": n} for n in names]}]},
+            "diag/commercial/ilm_explain.json": {"indices": {n: {"managed": True, "policy": "p", "phase": "hot", "action": "rollover"} for n in names}},
+            "diag/commercial/ilm_policies.json": {"p": {"policy": {"phases": phases}}},
+            "diag/indices_stats.json": self._stats(names),
+        }
+
+    def test_a_rolled_generation_with_unreadable_dates_is_counted_as_unknown_not_as_zero_hot_days(self):
+        row = _analyze(self._undated_stream())
+        # Neither generation can be timed, and neither is standalone: both are in a rollover series.
+        self.assertAlmostEqual(row["retention_days"], 10.0, places=3)             # a floor: min_age alone
+        self.assertEqual(row["retention_rollover_unknown_bytes"], 2 * self.GB)
+
+    def test_a_rolled_generation_with_unreadable_dates_takes_the_policys_rollover_max_age(self):
+        row = _analyze(self._undated_stream(hot="7d"))
+        self.assertAlmostEqual(row["retention_days"], 17.0, places=3)
+        self.assertAlmostEqual(row["retention_rollover_days"], 7.0, places=3)
+        self.assertEqual(row["retention_rollover_unknown_bytes"], 0)
 
     def test_an_index_outside_a_rollover_series_is_aged_from_creation(self):
         row = _analyze({

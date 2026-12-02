@@ -19,6 +19,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 
+from deployment_keys import Labeler, relabel_buckets
+
 ROOT = Path(__file__).resolve().parents[1]
 TAX = json.loads((ROOT / "references" / "taxonomy.json").read_text())
 SEARCH = set(TAX["search"])
@@ -32,10 +34,16 @@ ORG_KEEP = (
 
 # One month is 30.416 days everywhere a lookback total becomes a monthly figure.
 DAYS_PER_MONTH = 30.416
-# Size of every terms aggregation on deployment.name. An aggregation that still
+# Size of every terms aggregation on deployment.id. An aggregation that still
 # leaves deployments out is named in the output's `truncated` list.
 DEP_TERMS_SIZE = 300
 COMPOSITE_PAGE_SIZE = 5000
+# The latest name of a deployment id, as a sub-aggregation. A terms aggregation on deployment.id reads its
+# name from here (deployment_keys.relabel_buckets).
+DEP_NAME_AGG = {
+    "terms": {"field": "deployment.name", "size": 1, "order": {"latest": "desc"}},
+    "aggs": {"latest": {"max": {"field": "@timestamp"}}},
+}
 COMPOSITE_MAX_PAGES = 10000
 ES_RETRIES = 3
 # A storage snapshot older than this many days before the range end is stale.
@@ -1593,6 +1601,36 @@ def main() -> None:
         )
     filt = [org_q, {"range": {"@timestamp": rng}}]
 
+    # Cloud Tracker names are not unique (more distinct deployment.id than deployment.name values), so every
+    # aggregation below groups on deployment.id and the labeler turns the id into the one name the report keys by:
+    # the name itself unless another id shares it, then `name [id8]`. A renamed deployment is one id and keeps its
+    # latest name. See deployment_keys.py.
+    labeler = Labeler()
+    id_status = composite_pages(
+        base,
+        key,
+        "cloud-tracker-billing-*/_search",
+        {
+            "size": 0,
+            "query": {"bool": {"filter": filt + [{"exists": {"field": "deployment.name"}}]}},
+            "aggs": {
+                "dep_ids": {
+                    "composite": {"size": COMPOSITE_PAGE_SIZE, "sources": [{"id": {"terms": {"field": "deployment.id"}}}]},
+                    "aggs": {"dep_name": DEP_NAME_AGG},
+                }
+            },
+        },
+        "dep_ids",
+        lambda bucket: labeler.register(
+            (bucket.get("key") or {}).get("id"),
+            (((bucket.get("dep_name") or {}).get("buckets")) or [{}])[0].get("key"),
+        ),
+    )
+    labeler.finalize()
+    if not id_status["complete"]:
+        truncated.append("billing.deployment_ids")
+        print(f"WARN: the deployment id list is incomplete: {id_status['reason']}", file=sys.stderr)
+
     bill = es_post(
         base,
         key,
@@ -1602,8 +1640,9 @@ def main() -> None:
             "query": {"bool": {"filter": filt}},
             "aggs": {
                 "by_dep": {
-                    "terms": {"field": "deployment.name", "size": DEP_TERMS_SIZE, "order": {"ecu": "desc"}},
+                    "terms": {"field": "deployment.id", "size": DEP_TERMS_SIZE, "order": {"ecu": "desc"}},
                     "aggs": {
+                        "dep_name": DEP_NAME_AGG,
                         "ecu": {"sum": {"field": "cost"}},
                         "types": {"terms": {"field": "type", "size": 50}, "aggs": {"ecu": {"sum": {"field": "cost"}}}},
                         "skus": {"terms": {"field": "sku", "size": 40}, "aggs": {"ecu": {"sum": {"field": "cost"}}}},
@@ -1677,6 +1716,13 @@ def main() -> None:
         return str(value)[:10]
 
     daily_dep_costs: dict[str, dict[str, float]] = defaultdict(dict)
+    def collect_daily_dep(bucket: dict) -> None:
+        row = bucket.get("key") or {}
+        label = labeler.label(row.get("deployment"))
+        if label is None:      # an id with no name, which a terms source on deployment.name never returned
+            return
+        daily_dep_costs[composite_day(row.get("day"))][label] = float(((bucket.get("ecu") or {}).get("value")) or 0)
+
     daily_dep_status = composite_pages(
         base,
         key,
@@ -1690,7 +1736,7 @@ def main() -> None:
                         "size": COMPOSITE_PAGE_SIZE,
                         "sources": [
                             {"day": {"date_histogram": {"field": "@timestamp", "calendar_interval": "day"}}},
-                            {"deployment": {"terms": {"field": "deployment.name"}}},
+                            {"deployment": {"terms": {"field": "deployment.id"}}},
                         ],
                     },
                     "aggs": {"ecu": {"sum": {"field": "cost"}}},
@@ -1698,17 +1744,16 @@ def main() -> None:
             },
         },
         "daily_deployments",
-        lambda bucket: daily_dep_costs[composite_day((bucket.get("key") or {}).get("day"))].__setitem__(
-            str((bucket.get("key") or {}).get("deployment") or ""),
-            float(((bucket.get("ecu") or {}).get("value")) or 0),
-        ),
+        collect_daily_dep,
     )
 
     daily_ai_by_name: dict[str, dict[str, dict]] = defaultdict(dict)
 
     def collect_daily_ai(bucket: dict) -> None:
         key_row = bucket.get("key") or {}
-        name = str(key_row.get("deployment") or "")
+        name = labeler.label(key_row.get("deployment"))
+        if name is None:
+            return
         day = composite_day(key_row.get("day"))
         sku = str(key_row.get("sku") or "")
         ecu = float(((bucket.get("ecu") or {}).get("value")) or 0)
@@ -1749,7 +1794,7 @@ def main() -> None:
                         "size": COMPOSITE_PAGE_SIZE,
                         "sources": [
                             {"day": {"date_histogram": {"field": "@timestamp", "calendar_interval": "day"}}},
-                            {"deployment": {"terms": {"field": "deployment.name"}}},
+                            {"deployment": {"terms": {"field": "deployment.id"}}},
                             {"sku": {"terms": {"field": "sku"}}},
                         ],
                     },
@@ -1767,7 +1812,7 @@ def main() -> None:
     billing_ai_by_name: dict[str, dict] = {}
 
     def collect_billing_ai(bucket: dict) -> None:
-        name = str((bucket.get("key") or {}).get("deployment") or "")
+        name = labeler.label((bucket.get("key") or {}).get("deployment"))
         if not name:
             return
         billing_ai_by_name[name] = {
@@ -1788,7 +1833,7 @@ def main() -> None:
                 "deployment_ai_totals": {
                     "composite": {
                         "size": COMPOSITE_PAGE_SIZE,
-                        "sources": [{"deployment": {"terms": {"field": "deployment.name"}}}],
+                        "sources": [{"deployment": {"terms": {"field": "deployment.id"}}}],
                     },
                     "aggs": {
                         "eis": {
@@ -1833,8 +1878,9 @@ def main() -> None:
             "aggs": {
                 "use_case": {"terms": {"field": "use_case", "size": 10}},
                 "by_dep": {
-                    "terms": {"field": "deployment.name", "size": DEP_TERMS_SIZE},
+                    "terms": {"field": "deployment.id", "size": DEP_TERMS_SIZE},
                     "aggs": {
+                        "dep_name": DEP_NAME_AGG,
                         "latest": {
                             "top_hits": {
                                 "size": 1,
@@ -1858,8 +1904,9 @@ def main() -> None:
             "query": {"bool": {"filter": [org_clause(org_ids or [org_id])]}},
             "aggs": {
                 "by_dep": {
-                    "terms": {"field": "deployment.name", "size": DEP_TERMS_SIZE},
+                    "terms": {"field": "deployment.id", "size": DEP_TERMS_SIZE},
                     "aggs": {
+                        "dep_name": DEP_NAME_AGG,
                         "latest": {
                             "top_hits": {
                                 "size": 1,
@@ -1889,6 +1936,10 @@ def main() -> None:
         },
     )["hits"]
     inv = {h["_source"]["name"]: h["_source"] for h in inv_res["hits"] if h["_source"].get("name")}
+
+    for response in (bill, feats, telem):
+        if "by_dep" in (response.get("aggregations") or {}):
+            response["aggregations"]["by_dep"] = relabel_buckets(response["aggregations"]["by_dep"], labeler)
 
     # A terms aggregation that left deployments out says so in sum_other_doc_count.
     def _other(agg: dict | None) -> int:
@@ -1931,7 +1982,8 @@ def main() -> None:
         template = b["templates"]["buckets"][0]["key"] if b["templates"]["buckets"] else None
         version = str(b["versions"]["buckets"][0]["key"]) if b["versions"]["buckets"] else None
         feat = feat_by.get(name) or {}
-        inv_row = inv.get(name) or {}
+        # The inventory index has no deployment.id, so it can only be matched on a name that one id carries.
+        inv_row = {} if labeler.collided(name) else (inv.get(labeler.base_name(name)) or {})
         version = version or inv_row.get("stack_version") or (feat.get("deployment") or {}).get("stack_version")
         template = template or inv_row.get("template")
         provider = inv_row.get("provider")
@@ -1997,6 +2049,7 @@ def main() -> None:
         models = sorted({x["model"] for x in infer_skus if x.get("model")})
         item = {
             "name": name,
+            "id": b.get("deployment_id"),
             "version": version,
             "template": template,
             "provider": provider,
@@ -2573,6 +2626,11 @@ def main() -> None:
         },
         # Aggregations that left deployments out (more than DEP_TERMS_SIZE names). Empty when none did.
         "truncated": truncated,
+        # Deployments are keyed by a label made from deployment.id (deployment_keys.py): the name when no other
+        # id has it, else `name [id8]`. `deployment_ids` maps each label to its id. A report without this stamp
+        # was grouped on the name and can have merged two deployments that share one.
+        "deployment_key": "id",
+        "deployment_ids": labeler.ids(),
     }
 
     text = json.dumps(out, indent=2 if args.pretty else None, separators=(",", ":"))

@@ -25,7 +25,8 @@ from quote_checks import (
     observability_echo_gate,
 )
 
-from constants import DAYS_PER_MONTH, ESTIMATE_MONTHS
+from constants import DAYS_PER_MONTH, EXCLUDED_FROM_ESTIMATE
+from diag_inputs import written_month
 from consolidation_scope import (
     FIXED_TIERS, O11Y_METER_FACTOR, PRICING_SOURCE, RETENTION_SCENARIOS, TAIL_SHARE_PCT, TOP_N,
     _apply_eis_to_plan, _apply_search_estimator, _apply_sheet_readback, _deployment_bars,
@@ -38,8 +39,9 @@ from consolidation_regional import (
     _replicate_by_region, _sync_plan_to_quote, recent_ech_months, recent_ech_months_priced,
 )
 from consolidation_eis import _apply_search_eis, _search_eis, ml_node_ecu
+import search_inputs
 from cost_table import cost_by_deployment, one_to_one_estimates
-from consolidation_headline import apply_one_to_one, apply_peak_month, ceiling_basis, headline_facts
+from consolidation_headline import apply_one_to_one, apply_peak_month, apply_window_average, ceiling_basis, headline_facts
 from serverless_regions import SERVERLESS_REGIONS_READ, SERVERLESS_REGIONS_URL, region_table_age_days, region_table_is_stale
 
 # consolidation.py is also the façade the runner, the renderers and the tests import from.
@@ -260,10 +262,38 @@ def _quote_lines(by_solution: dict, sz: dict) -> list[dict]:
     return quotes
 
 
+def note_excluded_charges(sz: dict, *, priced: bool) -> bool:
+    """Record `charges_not_in_estimate` on a priced quote, once. True when it was added.
+
+    The ECH figure is the K360 cost field, which carries data transfer. The serverless estimate prices none of
+    what `EXCLUDED_FROM_ESTIMATE` names, so those ECH charges are compared against no serverless price.
+    """
+    if not priced:
+        return False
+    limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
+    if any(row.get("code") == "charges_not_in_estimate" for row in limits):
+        return False
+    limits.append({
+        "code": "charges_not_in_estimate",
+        "detail": (
+            f"The serverless estimate does not price {', '.join(EXCLUDED_FROM_ESTIMATE)}. The ECH figure is the K360 cost "
+            "field, which carries data transfer, so those ECH charges are compared against no serverless price. That leans "
+            "toward serverless looking cheaper. It is small for most fleets and can be large for a data-heavy one."
+        ),
+        "severity": "medium",
+    })
+    return True
+
+
 def _sensitivity(acc: dict, sz: dict, by_solution: dict, dom: dict, dominant: str, con: dict,
                  ecu: dict, stored_gb: float, ech_mo: float, ech_window_mo: float,
-                 svls_total_mo: float, ech_comparison_available: bool, fixed_mo: float = 0.0) -> tuple[list[dict], list[dict]]:
-    """Volume sensitivities. The estimator is not re-run: these rows scale one measurement."""
+                 svls_total_mo: float, ech_comparison_available: bool, fixed_mo: float = 0.0,
+                 basis: str | None = None) -> tuple[list[dict], list[dict]]:
+    """Volume sensitivities. The estimator is not re-run: these rows scale one measurement.
+
+    `svls_total_mo` is the serverless dollar the cover prints (with the ML capacity), so the scale-1.0 row is
+    the headline. `basis` says which headline that is, `1to1` or `floor`, and is written on every fleet row.
+    """
     e = ecu
     # ---- sensitivity: volume only. The quote is not re-run.
     dom_gb = float(dom.get("stored_gb") or 0)
@@ -309,6 +339,7 @@ def _sensitivity(acc: dict, sz: dict, by_solution: dict, dom: dict, dominant: st
             "eis_mo": round(eis_usage, 2) if eis_usage else None,
             "save_vs_list_mo": round(ech_mo * k - svl_k, 2) if svl_k is not None and ech_comparison_available else None,
             "note": "Bulk was measured once. This row only scales that measurement." if "illustrative" in label else None,
+            "basis": basis,
         })
 
     return retention_rows, fleet_rows
@@ -820,7 +851,6 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
     if scope and scope.get("status") == "complete" and scope.get("scope") == "priced":
         peak = apply_peak_month(savings, region_support, pricing_model, priced_months)
         if peak:
-            priced_months["headline_basis"] = peak["basis"]
             if peak["at_peak"]:
                 notes.append(
                     f"ECH in the comparison is the highest of the last {len(peak['months'])} complete months, {peak['month']} "
@@ -837,6 +867,9 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
                     "the serverless estimate is sized on the current measured workload, so the comparison is what the "
                     "account pays now, not what it has stopped paying."
                 )
+    elif scope and scope.get("status") == "complete":
+        # `--ech-scope all` compares the whole quote window. The brief says so.
+        apply_window_average(savings, priced_months)
     if pricing_model["model"] == "1to1":
         floor_opt = pricing_model["floor"]
         notes.append(
@@ -850,6 +883,25 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
             limits.append({
                 "code": "one_to_one_unpriced",
                 "detail": f"The one-project-per-deployment price could not be assembled, so the quote is the consolidated floor: {basis['reason']}.",
+                "severity": "medium",
+            })
+
+    note_excluded_charges(sz, priced=savings.get("serverless_mo") is not None)
+
+    # A region's Search traffic is measured for its deployments together. In the one-project-per-deployment
+    # price each deployment's sheet takes its store share of that rate, so say so beside the quote.
+    search_allocation = search_inputs.search_allocation(acc)
+    if search_allocation and pricing_model["model"] == "1to1":
+        limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
+        if not any(row.get("code") == "search_allocated_by_store_share" for row in limits):
+            names = ", ".join(sorted(search_allocation["regions"]))
+            limits.append({
+                "code": "search_allocated_by_store_share",
+                "detail": (
+                    f"Search traffic is measured for each region's deployments together ({names}), then divided across them by "
+                    "share of Search store. The regional total is measured. A deployment's own Search price is an allocation: a "
+                    "busy small deployment is under-priced and a quiet large one over-priced."
+                ),
                 "severity": "medium",
             })
 
@@ -914,7 +966,9 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
 
     retention_rows, fleet_rows = _sensitivity(
         acc, sz, by_solution, dom, dominant, con, e, stored_gb, ech_mo, ech_window_mo,
-        svls_total_mo, ech_comparison_available, fixed_mo=ml_eis_mo or 0.0,
+        # The printed headline, not the floor: under 1:1 the two differ, and the baseline row has to be the cover.
+        savings["serverless_mo"] if savings.get("serverless_mo") is not None else svls_total_mo,
+        ech_comparison_available, fixed_mo=ml_eis_mo or 0.0, basis=pricing_model.get("model"),
     )
 
     # ---- architecture: one serverless project per solution per region
@@ -1004,7 +1058,8 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "savings": savings,
         "ech_recent_months": recent_ech_months(acc),
         "ech_recent_months_priced": priced_months,
-        "estimate_months": None if (acc.get("meta") or {}).get("retention_month_basis") == "unascertained" else int((acc.get("meta") or {}).get("estimate_months") or 12),
+        "estimate_months": written_month(acc.get("meta")),
+        "excluded_from_estimate": list(EXCLUDED_FROM_ESTIMATE),
         "retention_days": (acc.get("meta") or {}).get("retention_days"),
         "retention_index_days": (acc.get("meta") or {}).get("retention_index_days"),
         "retention_index_count": (acc.get("meta") or {}).get("retention_index_count"),
@@ -1027,6 +1082,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "deployment_plan_floor": int((sz.get("deployment_plan") or {}).get("floor") or 1),
         "per_cluster_plan": per_cluster_plan(sz, acc, infra) if sz.get("deployment_plan") and not (sz.get("deployment_plan") or {}).get("error") else None,
         "search_power": _search_power(sz, by_solution, acc),
+        "search_allocation": search_allocation,
         "fragmentation": fragmentation,
         "by_deployment_basis": "daily_deployment_billing" if (scope or {}).get("status") == "complete" else "lookback_at_window_pace",
         "architecture": architecture,

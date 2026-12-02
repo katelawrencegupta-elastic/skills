@@ -770,6 +770,12 @@ def storage_section(org: dict, cloud: dict) -> dict:
     }
 
 
+def deployment_key_of(org: dict) -> str:
+    """How the org report keyed its deployments: `id` (grouped on deployment.id, names made unique from it) or
+    `name`. A report fetched before the stamp existed was grouped on the name."""
+    return "id" if (org or {}).get("deployment_key") == "id" else "name"
+
+
 def solutions_section(org: dict, infra: dict | None) -> dict:
     items = (org.get("deployments") or {}).get("items") or []
     stor = {s["name"]: float(s.get("data_stored_gb") or 0) for s in (org.get("storage") or {}).get("by_deployment") or []}
@@ -814,6 +820,7 @@ def solutions_section(org: dict, infra: dict | None) -> dict:
         rows.append(
             {
                 "name": d["name"],
+                "id": d.get("id"),
                 "solution": sol,
                 "method": method,
                 "platform": d.get("platform"),
@@ -1561,19 +1568,20 @@ def sizing_inputs(acc: dict, org: dict, retention_months: float, security_retent
     se = block("search", retention_months)
     se["workload"] = acc["workload"]
     cs = acc["cloud"]["summary"]
-    # The account's own plan (the one with the most ECU) is its support level. Without a recognised plan the estimator's
-    # default stands, Premium, priced as Enterprise (15%). --support overrides either.
+    # Serverless adds Enterprise support only (15%), whatever the account's ECH plan is, so the estimate is always Premium
+    # (priced as Enterprise). The account's own plan (the one with the most ECU) is kept for the cover: a Platinum or Gold
+    # account steps up to Enterprise when it moves. --support Standard prices the estimate with no support.
     plan = str(cs.get("plan") or "").strip()
-    known = plan.lower() in {"standard", "gold", "platinum", "enterprise", "limited", "base", "enhanced", "premium"}
-    support_tier, support_source = (plan, "K360 plan") if known else ("Premium", "default")
+    ech_plan = plan if plan.lower() in {"standard", "gold", "platinum", "enterprise"} else None
     return {
         "triggered": acc["platform"]["sizing_triggered"],
         "threshold_pct": SIZING_THRESHOLD_PCT,
         "ech_share_pct": acc["platform"]["ech_share_pct"],
         "provider": cs.get("provider"),
         "region": cs.get("region"),
-        "support_tier": support_tier,
-        "support_tier_source": support_source,
+        "support_tier": "Premium",
+        "support_tier_source": "Serverless offers Enterprise support only",
+        "ech_plan": ech_plan,
         "feature_tier": "Complete",
         "consolidated": {"observability": o, "security": s, "search": se},
         "notes": [
@@ -1757,6 +1765,7 @@ def build_account(org: dict, infra: dict | None, *, when: date | None = None, re
             "date": when.isoformat(),
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
             "lookback": org.get("range"),
+            "deployment_key": deployment_key_of(org),
             "org": {k: v for k, v in (org.get("organization") or {}).items() if k in ("id", "ids", "AE", "ARR", "segment", "geo", "region", "contract", "customer_type")},
             "license": org.get("license"),
         }

@@ -45,6 +45,63 @@ def _check_names() -> set[str]:
     return names
 
 
+def _warning_checks() -> set[str]:
+    """Every check name the code can mark `warning`, read from quote_checks.py.
+
+    A function that assigns a `warning` key owns every check name it builds. A check that takes its name as
+    an argument (`_share_limit_row`) is a warning where a call site passes `blocks_quote=False`.
+    """
+    tree = ast.parse((HERE / "quote_checks.py").read_text())
+
+    def literal_name(call: ast.Call) -> str | None:
+        func = call.func
+        if isinstance(func, ast.Name) and func.id in {"_integrity_row", "_share_limit_row"} and call.args:
+            arg = call.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                return arg.value
+        return None
+
+    names: set[str] = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        sets_warning = any(
+            isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == "warning" for t in node.targets
+            )
+            for node in ast.walk(fn)
+        )
+        if fn.name != "_share_limit_row" and sets_warning:
+            names |= {n for n in (literal_name(c) for c in ast.walk(fn) if isinstance(c, ast.Call)) if n}
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call) and literal_name(call) and any(
+            kw.arg == "blocks_quote" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in call.keywords
+        ):
+            names.add(literal_name(call))
+    return names
+
+
+# Identifies the run. Nothing is read from these to write a quote, so SKILL.md does not list them.
+BRIEF_IDENTITY_KEYS = {"customer", "date", "run_key", "organization_id", "organization_ids"}
+
+
+def _emitted_brief_keys() -> set[str]:
+    """The top-level keys `consolidation_brief` writes, read from run_consolidation.py."""
+    tree = ast.parse((HERE / "run_consolidation.py").read_text())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "consolidation_brief")
+    keys: set[str] = set()
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "out" and isinstance(node.value, ast.Dict):
+                keys |= {k.value for k in node.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id == "out" \
+                    and isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                keys.add(target.slice.value)
+    return keys
+
+
 def _table_checks() -> set[str]:
     text = (SKILL / "references" / "calculations.md").read_text()
     found = set()
@@ -194,6 +251,158 @@ class DocLintTests(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+    def test_every_check_that_can_warn_is_named_in_the_warning_lists(self):
+        """SKILL.md and calculations.md each list the checks that warn instead of failing the quote."""
+        skill = next(line for line in (SKILL / "SKILL.md").read_text().splitlines() if " are warnings" in line)
+        calc = next(line for line in (SKILL / "references" / "calculations.md").read_text().splitlines() if " are the exception" in line)
+        warns = _warning_checks()
+        self.assertTrue(warns, "no warning check found: the AST scan is broken")
+        self.assertEqual(sorted(n for n in warns if n not in skill), [], "missing from SKILL.md")
+        self.assertEqual(sorted(n for n in warns if n not in calc), [], "missing from calculations.md")
+
+    def test_the_brief_keys_the_run_writes_are_named_in_the_skill(self):
+        """The other direction of the brief-key test: a key the brief carries and the skill never mentions."""
+        keys = _emitted_brief_keys()
+        self.assertGreater(len(keys), 20, "the AST scan of consolidation_brief is broken")
+        unlisted = keys - _brief_keys() - BRIEF_IDENTITY_KEYS
+        self.assertEqual(sorted(unlisted), [])
+
+    def test_no_document_describes_the_retired_25_percent_steps(self):
+        """The plan is the ceiling and the floor. A step the code cannot produce must not be in the docs."""
+        hits = []
+        for path in DOCS + [SKILL.parent / "README.md"]:
+            text = path.read_text()
+            for phrase in ("round(previous", "−25%", "25% fewer", "at every step down to the floor", "## 2–5 projects"):
+                if phrase in text:
+                    hits.append(f"{path.name}: {phrase}")
+        self.assertEqual(hits, [])
+
+
+class PageOrderTests(unittest.TestCase):
+    """canvas-layout.md section 11 lists the pages the renderer emits, in the order it emits them."""
+
+    LAYOUT = SKILL.parent / "k360-account-analysis" / "references" / "canvas-layout.md"
+    # Sections that exist only for some accounts and that no offline fixture exercises.
+    NOT_IN_FIXTURES = {"Search inference, priced as EIS"}
+
+    @staticmethod
+    def _rendered(kind: str) -> dict[str, list[str]]:
+        import re
+        import sys
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import _test_support  # noqa: F401  (puts the renderer on the path)
+        from consolidation import build_consolidation
+        from fixture_loader import CASES, load_case
+        from render_pdf import render_appendix_html, render_consolidation_html
+        render = render_consolidation_html if kind == "consolidation" else render_appendix_html
+        out = {}
+        for name in CASES:
+            account, infra = load_case(name)
+            account["consolidation"] = build_consolidation(account, infra)
+            out[name] = [re.sub("<[^>]+>", "", t) for t in re.findall(r"<section class='sec[^']*'><h2>(.*?)</h2>", render(account))]
+        return out
+
+    def _documented(self, heading: str) -> list[str]:
+        """Bold titles on the numbered lines under a `### <heading>` line of section 11."""
+        import re
+        lines = self.LAYOUT.read_text().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.strip() == f"### {heading}")
+        titles = []
+        for line in lines[start + 1:]:
+            if line.startswith("#"):
+                break
+            m = re.match(r"\d+\. \*\*(.+?)\*\*", line)
+            if m:
+                titles.append(m.group(1))
+        return titles
+
+    @staticmethod
+    def _is_subsequence(part: list[str], whole: list[str]) -> bool:
+        it = iter(whole)
+        return all(any(t == w for w in it) for t in part)
+
+    def test_the_consolidation_pdf_pages_are_documented_in_order(self):
+        documented = self._documented("Consolidation PDF")
+        self.assertTrue(documented, "section 11 has no numbered page list under '### Consolidation PDF'")
+        rendered = self._rendered("consolidation")
+        for case, titles in rendered.items():
+            self.assertEqual([t for t in titles if t not in documented], [], f"{case}: rendered but not documented")
+            self.assertTrue(self._is_subsequence(titles, documented), f"{case}: documented in a different order than rendered: {titles}")
+        seen = {t for titles in rendered.values() for t in titles}
+        self.assertEqual(sorted(set(documented) - seen - self.NOT_IN_FIXTURES), [], "documented but never rendered")
+
+    def test_the_appendix_pages_are_documented_in_order(self):
+        documented = self._documented("Appendix document")
+        for case, titles in self._rendered("appendix").items():
+            self.assertEqual(titles, [t for t in documented if t in titles], case)
+            self.assertEqual([t for t in titles if t not in documented], [], case)
+
+    def test_no_document_numbers_a_page_of_the_consolidation_pdf(self):
+        """The cover starts the second page and can run over, so a page number is wrong somewhere. Name the page."""
+        import re
+        hits = []
+        for path in DOCS + [SKILL.parent / "README.md"]:
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"\b[Pp]ages? [0-9]\b", line):
+                    hits.append(f"{path.name}:{n}")
+        self.assertEqual(hits, [])
+
+
+class FailurePolicyTableTests(unittest.TestCase):
+    """SKILL.md says, step by step, which failures stop a run, which leave a draft and which continue."""
+
+    @staticmethod
+    def _section() -> str:
+        text = (SKILL / "SKILL.md").read_text()
+        start = text.index("## When a step fails")
+        end = text.find("\n## ", start + 5)
+        return text[start:end if end != -1 else None]
+
+    def test_the_table_exists_and_names_every_outcome(self):
+        section = self._section()
+        for outcome in ("Stops the run", "Draft", "Continues"):
+            self.assertIn(outcome, section)
+
+    def test_every_limit_code_the_table_names_is_one_the_run_records(self):
+        import re
+        source = (HERE / "run_consolidation.py").read_text()
+        codes = sorted(set(re.findall(r"`([a-z][a-z]*(?:_[a-z]+)+)`", self._section())))
+        self.assertTrue(codes, "the table names no limit code")
+        self.assertEqual([c for c in codes if f'"{c}"' not in source], [])
+
+    def test_a_failed_integrity_check_is_a_draft_in_the_skill(self):
+        text = (SKILL / "SKILL.md").read_text()
+        self.assertIn("draft_reasons", text)
+        self.assertIn("integrity failed", text)
+
+
+class RunSectionTests(unittest.TestCase):
+    """The Run section says what has to be true before the first run, and what a run writes."""
+
+    @staticmethod
+    def _between(start: str, end: str) -> str:
+        text = (SKILL / "SKILL.md").read_text()
+        a = text.index(start)
+        b = text.index(end, a + len(start))
+        return text[a:b]
+
+    def test_the_first_run_prerequisites_are_stated(self):
+        section = self._between("## Before the first run", "## What a run writes")
+        for needle in ("--preflight", "--allow-dirty", "exit 2", "VPN", "daily", "--diags-dir"):
+            self.assertIn(needle, section)
+
+    def test_what_a_run_writes_to_drive_is_stated(self):
+        section = self._between("## What a run writes", "## Read the brief")
+        for needle in ("Drive", "--skip-pdf-upload", "trash", "--fresh", "plan_sheets"):
+            self.assertIn(needle, section)
+
+    def test_the_first_command_in_the_run_section_is_the_preflight(self):
+        text = (SKILL / "SKILL.md").read_text()
+        run = text[text.index("## Run"):text.index("## Before the first run")]
+        first = run[run.index("run_consolidation.py"):].split("\n\n", 1)[0]
+        self.assertIn("--preflight", first)
+
 
 class NoRetentionDefaultTests(unittest.TestCase):
     """A retention month is measured or absent. No default age or month stands in for it."""
@@ -217,6 +426,30 @@ class NoRetentionDefaultTests(unittest.TestCase):
         source = (HERE / "admin_diags.py").read_text()
         self.assertNotIn("default_age", source)
         self.assertNotIn("fallback_30d", (HERE / "diag_inputs.py").read_text())
+
+    @staticmethod
+    def _sources():
+        return [path for path in sorted(HERE.glob("*.py")) if not path.name.startswith("test_") and path.name != "_test_support.py"]
+
+    def test_no_source_defaults_the_written_month_with_or(self):
+        """`estimate_months or 12` writes a month the bundles never measured the moment the value is falsy."""
+        import re
+        hits = []
+        for path in self._sources():
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"\bor\s+(ESTIMATE_MONTHS|12)\b", line) and "estimate_months" in line:
+                    hits.append(f"{path.name}:{n}")
+        self.assertEqual(hits, [])
+
+    def test_no_source_string_or_docstring_describes_a_30_day_default(self):
+        phrases = ("else 30 days", "Assumed 30-day", "assumed 30-day", "30-day default", "defaults to 30 days")
+        hits = []
+        for path in self._sources():
+            text = path.read_text()
+            for phrase in phrases:
+                if phrase in text:
+                    hits.append(f"{path.name}: {phrase}")
+        self.assertEqual(hits, [])
 
     def test_the_documented_limit_codes_are_the_emitted_ones(self):
         calc = (SKILL / "references" / "calculations.md").read_text()

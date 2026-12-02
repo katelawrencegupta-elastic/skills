@@ -60,8 +60,41 @@ class DeploymentCountTests(unittest.TestCase):
             [plan["projects"] for plan in region_feature_plans(one)],
             [43, 1],
         )
-        from diag_inputs import reduction_counts
-        self.assertEqual(reduction_counts(35, 14), [35, 26, 20, 15, 14])
+
+    def test_the_plan_is_two_bars_whatever_the_fleet_size(self):
+        import diag_inputs
+        from diag_inputs import region_feature_plans
+        rows = [{"name": f"d{i}", "solution": "observability", "region": "aws-us-east-1", "bulk_gb_day": 5 + i, "store_gb": 10 + i} for i in range(20)]
+        plans = region_feature_plans(rows)
+        self.assertEqual([(p["label"], p["projects"]) for p in plans], [("Ceiling", 20), ("Floor", 1)])
+        self.assertEqual(plans[1]["from_projects"], 20)
+        self.assertEqual(sorted(len(g) for g in plans[0]["groups"]), [1] * 20)
+        self.assertEqual(len(plans[1]["groups"]), 1)
+        self.assertEqual(len(plans[1]["groups"][0]), 20)
+        # The 25%-step series is gone, not just hidden.
+        self.assertFalse(hasattr(diag_inputs, "reduction_counts"))
+
+    def test_a_fleet_with_one_pair_per_deployment_has_only_the_ceiling(self):
+        from diag_inputs import region_feature_plans
+        rows = [
+            {"name": "a", "solution": "observability", "region": "east", "bulk_gb_day": 1, "store_gb": 1},
+            {"name": "b", "solution": "search", "region": "east", "bulk_gb_day": 1, "store_gb": 1},
+        ]
+        plans = region_feature_plans(rows)
+        self.assertEqual([(p["label"], p["projects"]) for p in plans], [("Ceiling", 2)])
+        self.assertEqual([(p["label"], p["projects"]) for p in region_feature_plans(rows[:1])], [("Ceiling", 1)])
+        self.assertEqual(region_feature_plans([]), [])
+
+    def test_the_ceiling_puts_the_largest_bulk_first_and_the_floor_the_largest_store_first(self):
+        from diag_inputs import region_feature_plans
+        rows = [
+            {"name": "small", "solution": "observability", "region": "east", "bulk_gb_day": 1, "store_gb": 100},
+            {"name": "big", "solution": "observability", "region": "east", "bulk_gb_day": 9, "store_gb": 5},
+            {"name": "w", "solution": "search", "region": "west", "bulk_gb_day": 1, "store_gb": 1},
+        ]
+        plans = region_feature_plans(rows)
+        self.assertEqual([g[0]["name"] for g in plans[0]["groups"]], ["big", "small", "w"])
+        self.assertEqual([sorted(r["name"] for r in g) for g in plans[1]["groups"]], [["big", "small"], ["w"]])
 
     def test_ceiling_roster_matches_the_cover_count(self):
         from size_serverless import plan_roster
@@ -283,7 +316,7 @@ class ConsolidationLayoutTests(unittest.TestCase):
         self.assertIn("<section class='sec'><h2>Appendix A</h2>", appendix)
         self.assertIn("<section class='sec newpage'><h2>Appendix B</h2>", appendix)
         self.assertIn("class='tbl'", html)
-        self.assertIn("class='consolidation'", html)
+        self.assertIn("class='consolidation", html)
         self.assertLess(appendix.find("Data used, and how the headline is calculated"), appendix.find("Quote integrity"))
 
     def test_raw_bulk_ingest_section_lists_each_deployment_with_its_calculation(self):
@@ -809,6 +842,40 @@ class ExcludeDeploymentTests(unittest.TestCase):
         self.assertEqual(acc["storage"]["size_gaps"], [])
         self.assertEqual(acc["meta"]["excluded_deployments"]["deployments"][0]["name"], "drop")
 
+    def test_an_excluded_id_removes_its_own_label_not_the_deployment_that_shares_its_name(self):
+        from exclusions import apply_exclusions
+        acc = self._acc()
+        a, b = "a" * 32, "b" * 32
+        acc["deployments"]["active"]["names"] = ["prod [aaaaaaaa]", "prod [bbbbbbbb]"]
+        acc["deployments"]["top"] = [{"name": "prod [aaaaaaaa]"}, {"name": "prod [bbbbbbbb]"}]
+        acc["solutions"]["by_deployment"] = [{"name": "prod [aaaaaaaa]", "platform": "ech"}, {"name": "prod [bbbbbbbb]", "platform": "ech"}]
+        acc["storage"] = {"by_deployment": [{"name": "prod [aaaaaaaa]"}, {"name": "prod [bbbbbbbb]"}], "size_gaps": []}
+        org = {"deployment_ids": {"prod [aaaaaaaa]": a, "prod [bbbbbbbb]": b},
+               "monthly": {"by_deployment": {"prod [bbbbbbbb]": {"months": ["2026-09", "2026-10", "2026-11"], "ecu": [40.0, 25.0, 10.0]}}}}
+        # The manifest and the admin list know the deployment by its name, which both share.
+        rec = apply_exclusions(acc, org, [{"id": b, "name": "prod"}])
+        self.assertEqual([d["name"] for d in acc["solutions"]["by_deployment"]], ["prod [aaaaaaaa]"])
+        self.assertEqual(acc["deployments"]["active"]["names"], ["prod [aaaaaaaa]"])
+        self.assertEqual(acc["ecu"]["monthly"]["totals"], [60.0, 75.0, 40.0])
+        self.assertEqual(rec["ecu_removed_over_lookback"], 75.0)
+
+    def test_a_report_without_the_id_map_still_excludes_by_name(self):
+        from exclusions import apply_exclusions
+        acc = self._acc()
+        apply_exclusions(acc, {"monthly": {"by_deployment": {}}}, [{"id": "a" * 32, "name": "drop"}])
+        self.assertEqual([d["name"] for d in acc["solutions"]["by_deployment"]], ["keep"])
+
+    def test_monitoring_clusters_are_resolved_to_ids_through_their_labels(self):
+        from exclusions import ids_for_names
+        a, b = "a" * 32, "b" * 32
+        labels = {"monitoring [aaaaaaaa]": a, "monitoring [bbbbbbbb]": b, "solo-monitoring": "c" * 32}
+        ids, unresolved = ids_for_names(list(labels), {a: "monitoring", b: "monitoring", "c" * 32: "solo-monitoring"}, labels)
+        self.assertEqual(sorted(ids), sorted(labels.values()))
+        self.assertEqual(unresolved, [])
+        # With no map (an old report) a name shared by several deployments still gives every id.
+        ids, unresolved = ids_for_names(["monitoring"], {a: "monitoring", b: "monitoring"})
+        self.assertEqual(sorted(ids), [a, b])
+
     def test_diagnostics_rows_of_excluded_ids_are_not_parsed(self):
         import admin_diags
         self.assertIn("exclude_ids", admin_diags.parse_diagnostics.__code__.co_varnames)
@@ -947,10 +1014,219 @@ class BillingWindowPeakTests(unittest.TestCase):
         from quote_checks import _billing_window_row
         months = [{"month": "2026-09", "cost": 685.03}, {"month": "2026-10", "cost": 8138.43}, {"month": "2026-11", "cost": 14256.55}]
         unstable = {"months": months, "stable": False}
-        self.assertFalse(_billing_window_row(unstable)["passed"])
-        peak = _billing_window_row({**unstable, "headline_basis": "peak_complete_month"})
+        # Neither shape blocks the quote: the comparison is already the latest month. Both are warnings.
+        plain = _billing_window_row(unstable)
+        self.assertTrue(plain["passed"])
+        self.assertTrue(plain["warning"])
+        peak = _billing_window_row({**unstable, "comparison_basis": "peak_complete_month"})
         self.assertTrue(peak["passed"])
+        self.assertTrue(peak["warning"])
+        self.assertEqual(peak["score"], 1.0)
         self.assertIn("highest month", peak["detail"])
+
+
+class ComparisonBasisInTheBriefTests(unittest.TestCase):
+    """`ech_recent_months_priced` names the figure the cover compares, and agrees with `savings.ech_peak`."""
+
+    def window(self, costs, stable, comparison=None, basis="three_complete_months"):
+        months = [{"month": f"2026-{9 + i:02d}", "cost": c, "stays_on_ech": 0} for i, c in enumerate(costs)]
+        return {"months": months, "stable": stable, "average": sum(costs) / len(costs), "comparison": comparison, "comparison_basis": basis}
+
+    def run_peak(self, priced):
+        from consolidation_headline import apply_peak_month
+        savings = {"serverless_mo": 80000.0, "ech_list_mo": 95000.0, "list_mo": 15000.0, "list_pct": 15.8}
+        peak = apply_peak_month(savings, {}, {"floor": {}}, priced)
+        return savings, peak
+
+    def test_a_stable_window_no_longer_says_three_month_average(self):
+        priced = self.window([90000.0, 95000.0, 100000.0], True, comparison=95000.0)
+        savings, peak = self.run_peak(priced)
+        self.assertEqual(savings["ech_list_mo"], 100000.0)
+        self.assertEqual(priced["comparison"], 100000.0)
+        self.assertEqual(priced["comparison_basis"], "peak_complete_month")
+        self.assertEqual(priced["comparison_basis"], peak["basis"])
+        self.assertEqual(priced["average"], 95000.0)  # the average stays on the record
+
+    def test_a_bill_that_fell_back_says_latest_complete_month(self):
+        priced = self.window([120000.0, 118000.0, 70000.0], False, comparison=70000.0, basis="latest_complete_month")
+        savings, peak = self.run_peak(priced)
+        self.assertEqual(priced["comparison"], 70000.0)
+        self.assertEqual(priced["comparison_basis"], "latest_complete_month")
+        self.assertFalse(peak["at_peak"])
+        self.assertNotIn("headline_basis", priced)
+
+    def test_nothing_is_written_when_there_is_nothing_to_restate(self):
+        priced = self.window([90000.0, 95000.0, 100000.0], True, comparison=95000.0)
+        from consolidation_headline import apply_peak_month
+        self.assertIsNone(apply_peak_month({"serverless_mo": None, "ech_list_mo": 1.0}, {}, {}, priced))
+        self.assertEqual(priced["comparison"], 95000.0)
+        self.assertEqual(priced["comparison_basis"], "three_complete_months")
+
+    def test_the_whole_window_scope_says_window_average(self):
+        from consolidation_headline import apply_window_average
+        priced = self.window([90000.0, 95000.0, 100000.0], True, comparison=95000.0)
+        apply_window_average({"ech_list_mo": 88000.0}, priced)
+        self.assertEqual(priced["comparison_basis"], "window_average")
+        self.assertEqual(priced["comparison"], 88000.0)
+
+    def test_an_unstable_whole_window_comparison_is_a_warning_that_says_so(self):
+        from quote_checks import _billing_window_row
+        priced = self.window([20000.0, 80000.0, 100000.0], False, comparison=88000.0, basis="window_average")
+        row = _billing_window_row(priced)
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertEqual(row["score"], 0.0)
+        self.assertIn("window average", row["detail"])
+        self.assertNotIn("latest complete month", row["detail"])
+
+
+class ChangeCategoriesTests(unittest.TestCase):
+    """The cover compares what ECH was made of with what serverless is made of, in categories a reader recognises."""
+
+    ECH = {"ECH capacity": 67089.78, "ECH fixed overhead": 5963.63, "ECH data transfer": 989.21, "ECH snapshots, other": 1156.75}
+    SVL = {"Search VCU": 68722.2, "Ingest": 2044.0, "Storage": 1352.71, "Support (Enterprise 15%)": 10817.84}
+
+    def by_label(self, rows):
+        return {label: value for label, value in rows}
+
+    def test_each_side_maps_into_the_same_five_categories(self):
+        from render_pdf import change_categories
+        got = self.by_label(change_categories(self.ECH, self.SVL))
+        self.assertAlmostEqual(got["Capacity → compute, ingest, storage"], 68722.2 + 2044.0 + 1352.71 - 67089.78, places=2)
+        self.assertAlmostEqual(got["Fixed overhead (none on serverless)"], -5963.63, places=2)
+        self.assertAlmostEqual(got["Data transfer, snapshots (not priced)"], -(989.21 + 1156.75), places=2)
+        self.assertAlmostEqual(got["Support (Enterprise 15%)"], 10817.84, places=2)
+        self.assertNotIn("ML nodes → ML / EIS carry-over", got)             # neither side has any
+
+    def test_the_changes_add_up_to_the_difference_between_the_two_totals(self):
+        from render_pdf import change_categories
+        rows = change_categories(self.ECH, self.SVL)
+        self.assertAlmostEqual(sum(v for _l, v in rows), sum(self.SVL.values()) - sum(self.ECH.values()), places=2)
+
+    def test_the_largest_change_comes_first(self):
+        from render_pdf import change_categories
+        values = [abs(v) for _l, v in change_categories(self.ECH, self.SVL)]
+        self.assertEqual(values, sorted(values, reverse=True))
+
+    def test_ml_nodes_meet_the_ml_carry_over(self):
+        from render_pdf import change_categories
+        got = self.by_label(change_categories({**self.ECH, "ECH ML nodes": 1278.84}, {**self.SVL, "ML / EIS carried over": 2805.81}))
+        self.assertAlmostEqual(got["ML nodes → ML / EIS carry-over"], 2805.81 - 1278.84, places=2)
+
+    def test_a_line_it_does_not_know_is_kept_and_not_lost(self):
+        from render_pdf import change_categories
+        rows = change_categories({"ECH capacity": 100.0, "ECH mystery": 40.0}, {"Search VCU": 90.0, "Mystery line": 10.0})
+        got = self.by_label(rows)
+        self.assertAlmostEqual(got["Other ECH charges"], -40.0, places=2)
+        self.assertAlmostEqual(sum(got.values()), 100.0 - 140.0, places=2)
+
+    def test_the_support_label_is_the_estimates_own(self):
+        from render_pdf import change_categories
+        got = self.by_label(change_categories(self.ECH, {**self.SVL, "Support (Platinum 10%)": 5.0, "Support (Enterprise 15%)": 0.0}))
+        self.assertIn("Support (Platinum 10%)", got)
+
+
+class ChangeFigureTests(unittest.TestCase):
+    MONTHS = [("Sep 2026", 9111.74), ("Oct 2026", 12691.30), ("Nov 2026", 14475.81)]
+    CHANGES = [("Fixed overhead (none on serverless)", -4272.94), ("ML nodes → ML / EIS carry-over", 1526.97),
+               ("Support (Enterprise 15%)", 1109.04), ("Data transfer, snapshots (not priced)", -732.54), ("Capacity → compute, ingest, storage", -365.78)]
+
+    def figure(self, **kw):
+        from render_pdf import change_figure
+        return change_figure(self.MONTHS, 11740.15, self.CHANGES, latest_label="Nov 2026", **kw)
+
+    def test_it_shows_each_month_the_estimate_every_change_and_the_net(self):
+        svg = self.figure()
+        for needle in ("Sep 2026", "Oct 2026", "Nov 2026", "$9,112", "$14,476", "Serverless", "estimate", "$11,740",
+                       "Fixed overhead (none on serverless)", "−$4,273", "+$1,527", "+$1,109", "−$733",
+                       "Net", "−$2,736", "cheaper on serverless", "costs more on serverless"):
+            self.assertIn(needle, svg)
+
+    def test_a_cost_is_red_and_a_saving_is_teal(self):
+        from render_pdf import TONE
+        svg = self.figure()
+        self.assertIn(TONE["danger"], svg)
+        self.assertIn(TONE["success"], svg)
+
+    def test_the_net_is_the_serverless_estimate_minus_the_latest_month(self):
+        self.assertIn("−$2,736", self.figure())
+        from render_pdf import change_figure
+        up = change_figure([("Nov 2026", 75199.37)], 82936.76, [("Support (Enterprise 15%)", 10817.84), ("Fixed overhead (none on serverless)", -5963.63),
+                           ("Capacity → compute, ingest, storage", 5029.13), ("Data transfer, snapshots (not priced)", -2145.96)], latest_label="Nov 2026")
+        self.assertIn("+$7,737", up)
+
+    def test_neutral_wording_names_a_difference_and_not_a_saving(self):
+        svg = self.figure(neutral=True)
+        self.assertIn("Net difference", svg)
+        self.assertNotIn("saving", svg.lower())
+
+    def test_it_stays_short_enough_for_the_cover_to_fit_one_printed_page(self):
+        import re
+        height = int(re.search(r"viewBox='0 0 940 (\d+)'", self.figure()).group(1))
+        self.assertLessEqual(height, 215)          # five categories and the net, with the axis words
+
+    def test_a_column_value_is_not_drawn_where_the_estimate_line_runs(self):
+        # The value sits at the foot of the column. The line is at the estimate's height, near the tops.
+        import re
+        svg = self.figure()
+        base = float(re.search(r"<line x1='0' y1='([\d.]+)' x2='340'", svg).group(1))
+        ys = [float(y) for y in re.findall(r"<text x='[\d.]+' y='([\d.]+)' font-size='12' font-weight='700' text-anchor='middle'", svg)]
+        self.assertTrue(ys)
+        self.assertTrue(all(abs(y - (base - 8)) < 0.5 for y in ys))
+
+    def test_it_is_an_svg_that_never_runs_wider_than_the_page(self):
+        svg = self.figure()
+        self.assertTrue(svg.lstrip().startswith("<svg"))
+        self.assertIn("viewBox", svg)
+        self.assertIn("width='100%'", svg)
+
+
+class CoverUsesTheChangeFigureTests(unittest.TestCase):
+    """The cover shows the figure when the components close on the headline, and the old stacked bars when they do not."""
+
+    HEADING = "what changes on serverless"
+
+    def account(self, *, close=True, case="ref-a"):
+        from fixture_loader import load_case
+        acc, infra = load_case(case)
+        cons = build_consolidation(acc, infra)
+        acc["consolidation"] = cons
+        month = (cons["ech_recent_months_priced"]["months"] or [{}])[-1]
+        ech, svl = float(month["cost"]), float(cons["savings"]["serverless_mo"])
+        cons["ech_composition"] = {"data_tiers_mo": ech * 0.6, "fixed_overhead_mo": ech * 0.3, "ml_nodes_mo": 0.0, "non_capacity_mo": ech * 0.1}
+        cons["one_to_one_estimates"] = [{"components": {"search_monthly": svl * 0.7, "ingest_monthly": svl * 0.1, "storage_monthly": svl * 0.05, "support_monthly": svl * 0.15 if close else svl * 0.9}}]
+        return acc
+
+    def cover(self, acc):
+        html = render_consolidation_html(acc)
+        start = html.index("<div class='cover")
+        return html[start:html.index("<section class='sec newpage'>", start)]
+
+    def test_the_cover_swaps_the_stacked_bars_for_the_change_figure(self):
+        cover = self.cover(self.account())
+        self.assertIn(self.HEADING, cover.lower())
+        self.assertIn("Net", cover)
+        self.assertNotIn("Each bar's label is its stack total", html_of(self.account()))
+
+    def test_a_split_that_does_not_add_up_keeps_the_stacked_bars(self):
+        cover = self.cover(self.account(close=False))
+        self.assertNotIn(self.HEADING, cover.lower())
+
+    def test_without_the_deployment_scoped_comparison_the_stacked_bars_stay(self):
+        # ref-b has no deployment-scoped billing, so the ECH month is not the headline's and the changes cannot close on it.
+        cover = self.cover(self.account(case="ref-b"))
+        self.assertNotIn(self.HEADING, cover.lower())
+
+    def test_the_net_on_the_cover_is_the_headline(self):
+        acc = self.account()
+        sv = acc["consolidation"]["savings"]
+        cover = self.cover(acc)
+        net = round(float(sv["serverless_mo"]) - float(sv["ech_list_mo"]))
+        self.assertIn(f"{'+' if net > 0 else '−'}${abs(net):,.0f}", cover)
+
+
+def html_of(acc) -> str:
+    return render_consolidation_html(acc)
 
 
 class RetiredDecommissionedTests(unittest.TestCase):
@@ -1057,6 +1333,17 @@ class CostByDeploymentTests(unittest.TestCase):
     def test_no_table_without_deployment_scoped_billing(self):
         from cost_table import cost_by_deployment
         self.assertIsNone(cost_by_deployment({}, savings={}, scope={"status": "unavailable"}, per_cluster_plan=None, ml_read=None))
+
+    def test_the_page_says_search_is_allocated_only_when_it_is(self):
+        from render_pdf import cost_table_section
+        t = self.build()
+        sv = {"ech_list_mo": 500.0, "serverless_mo": 900.0}
+        plain = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": sv}})
+        self.assertNotIn("divided across them by share of Search store", plain)
+        alloc = {"regions": {"r": {"deployments": [{"name": "s-1"}, {"name": "s-2"}]}}}
+        html = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": sv, "search_allocation": alloc}})
+        self.assertIn("divided across them by share of Search store", html)
+        self.assertIn("s-1, s-2", html)
 
     def test_the_page_lists_every_deployment_and_its_totals(self):
         from render_pdf import cost_table_section
@@ -1220,16 +1507,29 @@ class SupportUpliftCoverTests(unittest.TestCase):
         self.assertIn("Platinum support adds 10%", _support_uplift_cover(acc, c))
         self.assertEqual(_support_uplift_cover({"sizing": {"support_tier": "Standard"}}, c), "")
 
-    def test_the_tier_note_says_whether_the_tier_was_set(self):
-        from render_pdf import _support_uplift_cover
+    def test_the_callout_names_the_step_up_from_the_accounts_plan(self):
+        from render_pdf import _support_uplift_cover, support_uplift_drivers
         c = {"cost_by_deployment": {"rows": self.ROWS}}
-        chosen = _support_uplift_cover({"sizing": {"support_tier": "Platinum", "support_tier_set": True}}, c)
-        self.assertIn("The tier was set with --support Platinum", chosen)
-        self.assertNotIn("Premium", chosen)
-        default = _support_uplift_cover({"sizing": {"support_tier": "Premium"}}, c)
-        self.assertIn("sizing's default (Premium, priced as Enterprise)", default)
-        plan = _support_uplift_cover({"sizing": {"support_tier": "Platinum", "support_tier_source": "K360 plan"}}, c)
-        self.assertIn("account's K360 plan, Platinum", plan)
+        # Serverless offers Enterprise only, so the estimate is Premium (Enterprise) whatever the ECH plan is.
+        out = _support_uplift_cover({"sizing": {"support_tier": "Premium", "ech_plan": "Platinum"}}, c)
+        self.assertIn("Enterprise support adds 15%", out)
+        self.assertIn("on Platinum on ECH (10%)", out)
+        self.assertIn("steps up from 10% to 15%", out)
+        found = support_uplift_drivers(self.ROWS, "Premium", "Platinum")
+        self.assertAlmostEqual(found["drivers"][0]["step_up_mo"], 52341 * 0.05 / 1.15, places=2)
+        self.assertAlmostEqual(found["step_up_mo"], sum(d["step_up_mo"] for d in found["drivers"]), places=2)
+        same = _support_uplift_cover({"sizing": {"support_tier": "Premium", "ech_plan": "Enterprise"}}, c)
+        self.assertIn("the same support as the estimate", same)
+        self.assertNotIn("steps up", same)
+        self.assertIn("gave no plan", _support_uplift_cover({"sizing": {"support_tier": "Premium"}}, c))
+
+    def test_support_on_the_estimate_is_enterprise_or_none(self):
+        from run_account_analysis import parse_args
+        self.assertEqual(parse_args(argv=["--org", "X", "--support", "enterprise"]).support, "Enterprise")
+        self.assertEqual(parse_args(argv=["--org", "X", "--support", "standard"]).support, "Standard")
+        for refused in ("Platinum", "Gold"):
+            with self.assertRaises(SystemExit):
+                parse_args(argv=["--org", "X", "--support", refused])
 
 
 class CoverStackTests(unittest.TestCase):
@@ -1366,12 +1666,34 @@ class BillingWindowSymmetryTests(unittest.TestCase):
         self.assertTrue(self.stable_for([100000.0, 80000.0, 60000.0])["stable"])
         self.assertTrue(self.stable_for([60000.0, 80000.0, 100000.0])["stable"])
 
-    def test_a_bill_that_fell_back_does_not_get_the_peak_exception(self):
+    def test_a_bill_that_fell_back_is_a_warning_and_scores_zero(self):
         from quote_checks import _billing_window_row
         months = [{"month": "2026-09", "cost": 200000.0}, {"month": "2026-10", "cost": 62000.0}, {"month": "2026-11", "cost": 60000.0}]
-        # The headline is the latest month, so the growth exception must not fire and the check still reports.
-        row = _billing_window_row({"months": months, "stable": False, "headline_basis": "latest_complete_month"})
-        self.assertFalse(row["passed"])
+        # The headline is the latest month, so nothing is overstated. The check still reports the move and
+        # still lowers confidence (score 0), but it does not fail the quote.
+        row = _billing_window_row({"months": months, "stable": False, "comparison_basis": "latest_complete_month"})
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertEqual(row["score"], 0.0)
+        self.assertIn("2026-09", row["detail"])
+
+    def test_a_fell_back_bill_does_not_fail_integrity_or_the_chat_line(self):
+        from quote_checks import integrity_score
+        months = [{"month": "2026-09", "cost": 120000.0}, {"month": "2026-10", "cost": 118000.0}, {"month": "2026-11", "cost": 70000.0}]
+        scored = integrity_score({"billing_window": {"months": months, "stable": False, "comparison_basis": "latest_complete_month"}})
+        row = next(item for item in scored["checks"] if item["check"] == "Billing window")
+        self.assertTrue(row["warning"])
+        self.assertNotIn("Billing window", [c["check"] for c in scored["checks"] if c.get("passed") is False])
+
+
+class SupportCalloutWordingTests(unittest.TestCase):
+    def test_the_callout_says_ech_carries_its_plan_in_the_rate(self):
+        from render_pdf import _support_uplift_cover
+        rows = SupportUpliftCoverTests.ROWS
+        out = _support_uplift_cover({"sizing": {"support_tier": "Platinum"}}, {"cost_by_deployment": {"rows": rows}})
+        self.assertIn("carries its plan inside the rate", out)
+        self.assertIn("is not established from billing", out)
+        self.assertNotIn("with no support line. Support is", out)
 
 
 if __name__ == "__main__":

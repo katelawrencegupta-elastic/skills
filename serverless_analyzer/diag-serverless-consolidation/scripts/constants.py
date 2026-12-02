@@ -6,6 +6,13 @@ One copy of each figure. A local copy in another module will drift.
 DAYS_PER_MONTH = 30.416
 HOURS_PER_MONTH = 730
 ESTIMATE_MONTHS = 12
+# Charges the ECH bill carries and the serverless estimate does not price. Named in the brief, on the cover and in the
+# `charges_not_in_estimate` limit, so they are never left to the reader to infer.
+EXCLUDED_FROM_ESTIMATE = (
+    "data transfer out",
+    "cross-project search",
+    "Private Link",
+)
 SECURITY_EXPANSION = 1.66
 O11Y_METER_FACTOR = 1.595
 RATE_WINDOW_MAX_SHARE = 0.25
@@ -53,7 +60,8 @@ QUOTE_TELEMETRY_GRACE_S = 310
 # measured. The correctness checks — the sheet echo, the line and year totals, plan
 # consistency — are not here: they say a number is wrong, which is a pass/fail, not a degree.
 #   3  sets the price directly. Retention drives the estimator's retained-data ladder; the
-#      coverage and priced share decide how much of the fleet the quote even represents.
+#      coverage, priced share and the Search regions quoted decide how much of the fleet the quote even
+#      represents: a region with no read-back is not in the price at all.
 #   2  changes the price by a bounded amount: ingest the rate did not see, a substitute
 #      region's differential, an EIS line, the window a rate or a comparison was measured over.
 #   1  a flag beside a figure that was still measured.
@@ -62,6 +70,7 @@ CONFIDENCE_WEIGHTS = {
     "Retention basis": 3,
     "Bundle coverage": 3,
     "Priced share": 3,
+    "Search regions quoted": 3,
     "Rated ingest": 2,
     "Region fidelity": 2,
     "Search EIS data": 2,

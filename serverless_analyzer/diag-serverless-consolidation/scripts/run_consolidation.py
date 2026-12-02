@@ -35,9 +35,9 @@ K360_SCRIPTS = scripts_dir(_account_root)
 sys.path.insert(0, str(K360_SCRIPTS))
 
 from consolidation import apply_quote_lookback, billed_series, build_consolidation  # noqa: E402
-from diag_inputs import ESTIMATE_MONTHS  # noqa: E402
+from diag_inputs import ESTIMATE_MONTHS, written_month  # noqa: E402
 from privacy import seal_text  # noqa: E402
-from render_pdf import export_documents  # noqa: E402
+from render_pdf import export_documents, support_uplift_drivers  # noqa: E402
 from report_md import render  # noqa: E402
 from run_account_analysis import (  # noqa: E402
     _est,
@@ -50,7 +50,7 @@ from run_account_analysis import (  # noqa: E402
 )
 
 
-from constants import DIAGNOSTIC_STALE_DAYS, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
+from constants import DIAGNOSTIC_STALE_DAYS, EXCLUDED_FROM_ESTIMATE, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
 
 
 def _run(cmd: list[str]) -> None:
@@ -522,11 +522,33 @@ def _region_matches(estimators: dict) -> list[dict]:
     return rows
 
 
+# EXCLUDED_FROM_ESTIMATE (constants.py) names the charges the ECH bill carries and the serverless estimate does not
+# price. Every brief carries it so a summary cannot state the number without them.
+
+
+def draft_reasons_of(meta: dict | None, consolidation: dict | None) -> list[str]:
+    """Why a run is a draft, in the order a reader should act on them. Empty when it is verified.
+
+    A dirty checkout, a partial run (a failed sizing step the run went on from) and a quote that fails its own
+    integrity checks are all "not verified", and the PDF and the brief say so the same way.
+    """
+    meta = meta or {}
+    reasons = []
+    if (meta.get("method") or {}).get("uncommitted_changes"):
+        reasons.append("uncommitted changes")
+    if meta.get("draft"):
+        reasons.append("partial run")
+    if ((consolidation or {}).get("integrity") or {}).get("passed") is False:
+        reasons.append("integrity failed")
+    return reasons
+
+
 def consolidation_brief(acc: dict) -> dict:
     """Quote slice for the diagnostic skill. The account-summary brief stays separate."""
     m = acc.get("meta") or {}
     sz = acc.get("sizing") or {}
     cons = acc.get("consolidation") or {}
+    draft_reasons = draft_reasons_of(m, cons)
     est_in = sz.get("estimators") if isinstance(sz.get("estimators"), dict) else {}
     estimators = {}
     for key, entry in est_in.items():
@@ -570,7 +592,8 @@ def consolidation_brief(acc: dict) -> dict:
         "ech_recent_months": cons.get("ech_recent_months"),
         "ech_recent_months_priced": _priced_months_brief(cons.get("ech_recent_months_priced")),
         "estimate_months": cons.get("estimate_months"),
-        "draft": bool(m.get("draft")),
+        "draft": bool(draft_reasons),
+        "draft_reasons": draft_reasons,
         "notes": _ordered_notes(cons, sz),
         "limits": list(((sz.get("diagnostics") or {}).get("estimation_limits")) or []),
         "region_matches": _region_matches(est_in),
@@ -594,6 +617,12 @@ def consolidation_brief(acc: dict) -> dict:
     if org_ids:
         out["organization_id"] = (m.get("org") or {}).get("id")
         out["organization_ids"] = org_ids
+    out["support_tier"] = sz.get("support_tier")
+    out["support_tier_source"] = "--support" if sz.get("support_tier_set") else (sz.get("support_tier_source") or "default")
+    out["ech_plan"] = sz.get("ech_plan")
+    out["support_uplift"] = support_uplift_drivers(((cons.get("cost_by_deployment") or {}).get("rows")) or [], sz.get("support_tier"), sz.get("ech_plan"))
+    out["search_allocation"] = cons.get("search_allocation")
+    out["excluded_from_estimate"] = list(EXCLUDED_FROM_ESTIMATE)
     power = _search_power_brief(cons.get("search_power"))
     if power:
         out["search_power"] = power
@@ -669,6 +698,18 @@ def chat_lines(brief: dict) -> list[str]:
         head.append("Warning: " + ", ".join(warnings) + ". The quote is still produced.")
     if failed:
         head.append("Failed checks: " + ", ".join(failed))
+
+    uplift = brief.get("support_uplift")
+    if isinstance(uplift, dict) and uplift.get("drivers"):
+        n = len(uplift["drivers"])
+        head.append(
+            f"Support: {uplift.get('tier')} at {int(round(float(uplift.get('pct') or 0) * 100))}% is ${float(uplift.get('uplift_mo') or 0):,.0f}/mo "
+            f"of the ${float(uplift.get('gap_mo') or 0):,.0f}/mo that {n} deployment{'s' if n != 1 else ''} cost above ECH ({brief.get('support_tier_source')})."
+            + (
+                f" The account is on {uplift['ech_plan']} on ECH, so the step up to Enterprise is ${float(uplift.get('step_up_mo') or 0):,.0f}/mo of it."
+                if uplift.get("ech_plan") and uplift.get("step_up_mo") else ""
+            )
+        )
 
     links = brief.get("links") or {}
     shown = [links.get("drive")] if links.get("drive") else []
@@ -748,10 +789,8 @@ def _written_months(diag: dict, args) -> int | None:
     `retention_month_basis` `unascertained` means no index had a retention age and no delete age was
     measured. No default month stands in for that.
     """
-    meta = diag.get("meta") or {}
-    if meta.get("retention_month_basis") == "unascertained":
-        return None
-    return int(meta.get("estimate_months") or getattr(args, "estimate_months", None) or ESTIMATE_MONTHS)
+    # `args.estimate_months` is the K360 backup's own month and never stands in for the diagnostic quote's.
+    return written_month(diag.get("meta"))
 
 
 def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args) -> dict | None:
@@ -922,7 +961,8 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     # different billing window.
     try:
         # Search traffic is read from the service proxy request logs for each region's own Search deployments,
-        # and ingest from the diagnostic bundles, so no workload is scaled by a store share.
+        # and ingest from the diagnostic bundles. A project that holds part of a region takes its store share of
+        # the regional rate (search_inputs.project_inputs); the allocation is recorded and reported.
         import search_inputs
 
         base, key = search_inputs.settings(env)
@@ -936,6 +976,10 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         (diag.get("sizing") or {}).get("consolidated", {}).setdefault("search", {})["workload"] = diag["workload"]
         for region, why in (fetched.get("errors") or {}).items():
             note_limit(diag, "search_proxy_workload_missing", f"Search in {region} was left unquoted: {why}")
+        for region, detail in search_inputs.ingest_basis_limits(fetched):
+            note_limit(diag, "search_docs_rate_from_stored_size", detail, severity="medium")
+        for region, detail in search_inputs.peak_window_limits(fetched):
+            note_limit(diag, "search_nonpeak_exceeds_peak", detail, severity="low")
         for region, block in (fetched.get("regions") or {}).items():
             if (block.get("ingest") or {}).get("ingest_unmeasured"):
                 note_limit(
