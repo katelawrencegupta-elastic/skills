@@ -1561,13 +1561,19 @@ def sizing_inputs(acc: dict, org: dict, retention_months: float, security_retent
     se = block("search", retention_months)
     se["workload"] = acc["workload"]
     cs = acc["cloud"]["summary"]
+    # The account's own plan (the one with the most ECU) is its support level. Without a recognised plan the estimator's
+    # default stands, Premium, priced as Enterprise (15%). --support overrides either.
+    plan = str(cs.get("plan") or "").strip()
+    known = plan.lower() in {"standard", "gold", "platinum", "enterprise", "limited", "base", "enhanced", "premium"}
+    support_tier, support_source = (plan, "K360 plan") if known else ("Premium", "default")
     return {
         "triggered": acc["platform"]["sizing_triggered"],
         "threshold_pct": SIZING_THRESHOLD_PCT,
         "ech_share_pct": acc["platform"]["ech_share_pct"],
         "provider": cs.get("provider"),
         "region": cs.get("region"),
-        "support_tier": "Premium",
+        "support_tier": support_tier,
+        "support_tier_source": support_source,
         "feature_tier": "Complete",
         "consolidated": {"observability": o, "security": s, "search": se},
         "notes": [

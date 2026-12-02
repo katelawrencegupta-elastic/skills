@@ -1035,9 +1035,6 @@ class BulkCellTests(unittest.TestCase):
         self.assertEqual(bulk_cell(1.234), "1.23")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class BundleTrustTests(unittest.TestCase):
     """M5, M6 and M7: what is counted as customer data, and what is refused as a failed capture."""
@@ -1271,3 +1268,5 @@ class RolloverCoverageTests(unittest.TestCase):
         self.assertIsNone(cov["retention_rollover_days"])
         self.assertIsNone(cov["retention_rollover_unknown_share"])
         self.assertFalse(any(row["code"] == "retention_rollover_unknown" for row in cov["estimation_limits"]))
+if __name__ == "__main__":
+    unittest.main()

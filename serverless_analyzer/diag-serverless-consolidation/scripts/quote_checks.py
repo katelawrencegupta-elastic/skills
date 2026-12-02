@@ -425,14 +425,28 @@ def _priced_row(priced: dict | None) -> dict:
         return _integrity_row("Priced share", None, None, "This run has no per-deployment billing to split.")
     share = min(max(float(priced["share_pct"]), 0.0), 100.0)
     minimum = float(priced.get("min_pct") if priced.get("min_pct") is not None else 90.0)
-    unpriced = int(priced.get("unpriced") or 0)
+    retired = priced.get("retired") or {}
+    retired_names = [str(n) for n in (retired.get("names") or []) if n]
+    unpriced = int(priced.get("unpriced") or 0) - len(retired_names)
+    priced = {**priced, "unpriced_mo": float(priced.get("unpriced_mo") or 0) - float(retired.get("mo") or 0)}
     detail = f"Deployments with a serverless price carry {share:.1f}% of the ECH deployments' billed cost. The bar is {minimum:g}%."
     if unpriced:
         detail += f" {unpriced} {'deployment has' if unpriced == 1 else 'deployments have'} no price, ${float(priced.get('unpriced_mo') or 0):,.0f}/mo"
         names = [str(name) for name in (priced.get("names") or []) if name]
         detail += (": " + ", ".join(names)) if names else ""
         detail += "."
-    return _integrity_row("Priced share", share / 100.0, share >= minimum, detail)
+    row = _integrity_row("Priced share", share / 100.0, share >= minimum, detail)
+    if retired_names:
+        shown = ", ".join(retired_names[:6]) + ("" if len(retired_names) <= 6 else f", and {len(retired_names) - 6} more")
+        row["detail"] += (
+            f" Left out of that share: {len(retired_names)} decommissioned "
+            f"{'deployment' if len(retired_names) == 1 else 'deployments'} ({shown}), ${float(retired.get('mo') or 0):,.0f}/mo over the window, "
+            f"that billed nothing in {retired.get('latest_complete_month')}. That spend had already left the account before the latest month, "
+            "so no serverless project replaces it. They are still named as not compared."
+        )
+        if row.get("passed"):
+            row["warning"] = True
+    return row
 
 
 # Packing projects together can only save money or hold it level: it removes a project's fixed ingest
@@ -775,9 +789,14 @@ def _plan_consistency_row(block: dict | None) -> dict:
 
 
 def _billing_window_row(window: dict | None) -> dict:
-    """Fail when an earlier priced month is under half the latest month.
+    """Fail when an earlier priced month is under half the latest month, or over double it.
 
-    The comparison is then the latest month. Fewer than two months is n/a.
+    Either way the window does not represent what the account pays now. The comparison is then the latest
+    month, which is the honest figure but a narrower one than the window suggests, so the check still says
+    the bill moved. The one exception is a bill that grew into its latest month (`headline_basis`
+    `peak_complete_month`): the headline is already that month's peak, so the ramp cannot mislead it.
+    A bill that fell back has no such exception, because the drop is exactly what would be overstated.
+    Fewer than two months is n/a.
     """
     window = window or {}
     months = list(window.get("months") or [])
@@ -792,6 +811,16 @@ def _billing_window_row(window: dict | None) -> dict:
             f"Each of {len(months)} months is at least half of {latest.get('month')} (${float(latest.get('cost') or 0):,.2f}).",
         )
     earlier = ", ".join(f"{row.get('month')} ${float(row.get('cost') or 0):,.2f}" for row in months[:-1])
+    if window.get("headline_basis") == "peak_complete_month":
+        # An average would sit far below what the account pays now. The headline takes the highest month, so the
+        # unstable window no longer misleads it. The months stay named so the ramp is still on the page.
+        return _integrity_row(
+            "Billing window",
+            1.0,
+            True,
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${float(latest.get('cost') or 0):,.2f}). "
+            "The headline compares the highest month, not the average.",
+        )
     return _integrity_row(
         "Billing window",
         0.0,

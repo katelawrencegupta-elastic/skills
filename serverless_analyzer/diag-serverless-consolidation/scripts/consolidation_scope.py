@@ -292,6 +292,24 @@ def unpriced_reason(dep: dict, by_solution: dict, diagnostic: bool) -> str | Non
     return None
 
 
+def _latest_complete_month(ecu: dict) -> str | None:
+    monthly = ecu.get("monthly") or {}
+    partial = {str(m) for m in (monthly.get("partial_months") or [])}
+    complete = [str(m) for m in (monthly.get("months") or []) if str(m) not in partial]
+    return complete[-1] if complete else None
+
+
+def _stopped_before(ecu: dict, name: str, month: str | None) -> bool:
+    """True when the deployment billed nothing in `month`, the latest complete month. False when that is unknown."""
+    monthly = ecu.get("monthly") or {}
+    labels = [str(m) for m in (monthly.get("months") or [])]
+    series = (ecu.get("monthly_by_deployment") or {}).get(name)
+    if month is None or month not in labels or not isinstance(series, list):
+        return False
+    index = labels.index(month)
+    return index < len(series) and float(series[index] or 0) <= 0
+
+
 def ech_scope(acc: dict, by_solution: dict) -> dict | None:
     """Split quote-window billing from reconciled daily deployment cost series.
 
@@ -386,7 +404,17 @@ def ech_scope(acc: dict, by_solution: dict) -> dict | None:
     # A workload that stays on ECH is not a deployment the quote failed to price, so it is not in the
     # priced-share denominator or the unpriced counts. It is reported on its own.
     stays_n = len([row for row in unpriced if row.get("stays_on_ech")])
-    ech_only = priced + unpriced_total - stays
+    # A decommissioned deployment whose bill stopped before the latest complete month is spend that already
+    # left the account. No serverless project replaces it, so it is not in the priced-share denominator. It is
+    # still named as not compared, and the check says it was left out.
+    latest_month = _latest_complete_month(e)
+    retired: list[dict] = []
+    for row in unpriced:
+        if str(row.get("reason") or "").startswith("decommissioned") and _stopped_before(e, row["name"], latest_month):
+            row["retired_before"] = latest_month
+            retired.append(row)
+    retired_total = sum(by_name.get(row["name"], 0.0) for row in retired)
+    ech_only = priced + unpriced_total - stays - retired_total
     return {
         "status": "complete",
         "scope": opts["ech_scope"],
@@ -405,6 +433,11 @@ def ech_scope(acc: dict, by_solution: dict) -> dict | None:
         "unpriced_deployments": len(unpriced) - stays_n,
         "priced_share_pct": round(100 * priced / ech_only, 1) if ech_only > 0 else None,
         "min_priced_ecu_pct": opts["min_priced_ecu_pct"],
+        "retired_decommissioned": {
+            "latest_complete_month": latest_month,
+            "names": [row["name"] for row in retired],
+            "mo": round(retired_total * as_month, 2),
+        },
         "unpriced": unpriced,
         "by_deployment_mo": {name: round(value * as_month, 2) for name, value in by_name.items()},
         "method": "direct Cloud Tracker daily deployment cost, summed over the quote window; source totals reconcile to org daily billing.",

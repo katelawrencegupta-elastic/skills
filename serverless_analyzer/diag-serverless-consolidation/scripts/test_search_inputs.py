@@ -124,9 +124,6 @@ class WorkloadTests(unittest.TestCase):
         self.assertTrue(wl["quote_window_fetch_error"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DeadlineTests(unittest.TestCase):
     now = datetime(2026, 11, 23, 9, tzinfo=timezone.utc)
@@ -214,3 +211,5 @@ class MergedWorkloadShareTests(unittest.TestCase):
         self.assertGreater(search["idle_pct_hours_mo"], 50.0)          # 4 busy hours of 24 leaves most of the month idle
         total = search["peak"]["pct_hours_mo"] + search["nonpeak"]["pct_hours_mo"] + search["idle_pct_hours_mo"]
         self.assertAlmostEqual(total, 100.0, delta=1.0)
+if __name__ == "__main__":
+    unittest.main()

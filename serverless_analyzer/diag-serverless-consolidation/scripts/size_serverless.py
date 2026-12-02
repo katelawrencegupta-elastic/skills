@@ -467,6 +467,8 @@ def main() -> None:
     sz["estimators"] = estimators
     sz["sized_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     sz["support_tier"] = support
+    # Recorded so the cover can say whether the tier was chosen or is the default.
+    sz["support_tier_set"] = bool(args.support) or bool(sz.get("support_tier_set"))
     acc["sizing"] = sz
     seal_text(acc_path, json.dumps(acc, indent=2))
     seal_text(local_dir / sizing_name, json.dumps(sz, indent=2))

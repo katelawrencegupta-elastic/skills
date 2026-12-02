@@ -272,3 +272,83 @@ def apply_one_to_one(savings: dict, region_support: dict, basis: dict, ml_eis_mo
         "left_out": basis.get("left_out") or [],
         "floor": floor_option,
     }
+
+
+def apply_peak_month(savings: dict, region_support: dict, pricing_model: dict, priced_months: dict | None) -> dict | None:
+    """Compare serverless with the latest complete month, not the average of the window.
+
+    The comparison has to be what the account pays now, because the serverless estimate is sized on the
+    current measured workload. A bill that grew over the window makes the average sit far below that, so
+    the average is not the comparison; the latest complete month is.
+
+    When that month is also the highest of the window the comparison is a peak, and `basis` says so. When
+    an earlier month billed more -- the bill fell back, or one month carried a backfill or a migration --
+    that earlier figure is spend the account has already stopped paying. Comparing serverless against it
+    would overstate the reduction by however far the bill has since dropped, so it is never the headline.
+    `highest_month` keeps it on the record either way.
+
+    `savings`, the floor option and `with_stays` are all restated against the chosen month, so the cover,
+    the 1:1 page and the floor page show the same gap. The window average stays beside it as `ech_window_mo`.
+
+    Returns the block, or None when there is nothing to restate (no priced months, no serverless price,
+    or no ECH comparison): `savings` is then left exactly as it was.
+    """
+    months = [row for row in ((priced_months or {}).get("months") or []) if isinstance(row, dict) and isinstance(row.get("cost"), (int, float))]
+    one = savings.get("serverless_mo")
+    if not months or one is None or savings.get("ech_list_mo") is None:
+        return None
+
+    def billed(row: dict) -> float:
+        """The month's whole ECH bill: what the quote compares plus what stays on ECH."""
+        return float(row["cost"]) + float(row.get("stays_on_ech") or 0)
+
+    latest = months[-1]
+    highest = max(months, key=billed)
+    at_peak = billed(latest) >= billed(highest)
+    ech = round(float(latest["cost"]), 2)
+    stays = round(float(latest.get("stays_on_ech") or 0), 2)
+    if ech <= 0:
+        return None
+    block = {
+        "month": latest.get("month"),
+        "cost": ech,
+        "stays_on_ech": stays,
+        "basis": "peak_complete_month" if at_peak else "latest_complete_month",
+        "at_peak": at_peak,
+        "highest_month": highest.get("month"),
+        "highest_mo": round(float(highest["cost"]), 2),
+        "months": [{"month": r.get("month"), "cost": r.get("cost"), "stays_on_ech": r.get("stays_on_ech") or 0} for r in months],
+        "window_avg_mo": savings.get("ech_list_mo"),
+    }
+
+    def restate(target: dict, serverless_mo) -> None:
+        if serverless_mo is None:
+            return
+        target["list_mo"] = round(ech - float(serverless_mo), 2)
+        target["list_yr"] = round((ech - float(serverless_mo)) * 12, 2)
+        target["list_pct"] = round(100 * (ech - float(serverless_mo)) / ech, 1)
+
+    savings["ech_window_mo"] = savings["ech_list_mo"]
+    savings["ech_list_mo"] = ech
+    savings["ech_peak"] = block
+    restate(savings, one)
+    floor = (pricing_model or {}).get("floor")
+    if isinstance(floor, dict):
+        restate(floor, floor.get("serverless_mo"))
+        if stays and floor.get("serverless_mo") is not None and floor.get("with_stays"):
+            floor["with_stays"] = _with_stays(ech, stays, float(floor["serverless_mo"]))
+    if stays and region_support.get("with_stays") is not None:
+        region_support["with_stays"] = _with_stays(ech, stays, float(one))
+    return block
+
+
+def _with_stays(ech: float, stays: float, serverless_mo: float) -> dict:
+    today = round(ech + stays, 2)
+    after = round(serverless_mo + stays, 2)
+    return {
+        "serverless_plus_stays_mo": after,
+        "ech_today_mo": today,
+        "stays_mo": stays,
+        "delta_mo": round(today - after, 2),
+        "delta_pct": round(100 * (today - after) / today, 1) if today else None,
+    }

@@ -876,7 +876,8 @@ def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headl
             "priced": scope.get("priced_deployments"),
             "unpriced": scope.get("unpriced_deployments"),
             "unpriced_mo": scope.get("unpriced_mo"),
-            "names": [row["name"] for row in (scope.get("unpriced") or []) if not row.get("stays_on_ech")][:6],
+            "names": [row["name"] for row in (scope.get("unpriced") or []) if not row.get("stays_on_ech") and not row.get("retired_before")][:6],
+            "retired": scope.get("retired_decommissioned"),
         },
     })
 
@@ -975,7 +976,13 @@ def recent_ech_months_priced(acc: dict, by_solution: dict, n: int = 3) -> dict:
     latest_cost = months[-1]["cost"] if months else None
     stable = None
     if len(months) >= 2 and latest_cost is not None:
-        stable = all(float(row["cost"]) >= float(latest_cost) * BILLING_WINDOW_MIN_SHARE for row in months)
+        # Symmetric, because both directions make an average misleading. A month far below the latest means
+        # the bill ramped and the average sits under what the account pays now; a month far above it means the
+        # bill fell back, or carried a one-off backfill or migration, and the average sits over it. The bound
+        # is the same factor either way: within BILLING_WINDOW_MIN_SHARE of the latest, and within its inverse.
+        low = float(latest_cost) * BILLING_WINDOW_MIN_SHARE
+        high = (float(latest_cost) / BILLING_WINDOW_MIN_SHARE) if latest_cost else 0.0
+        stable = all(low <= float(row["cost"]) <= high for row in months)
     elif len(months) == 1:
         stable = True
     comparison = None
