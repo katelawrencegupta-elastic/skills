@@ -99,6 +99,37 @@ def ingest_from_diagnostics(row: dict) -> dict:
     return out
 
 
+# Non-peak traffic more than this share above peak is reported. Peak is a fixed window, so it is a finding about
+# how the workload was labelled, not a price change.
+NONPEAK_EXCEEDS_PEAK_SHARE = 0.20
+
+
+def peak_window_limits(workload: dict | None) -> list[tuple[str, str]]:
+    """(region, detail) for each region whose non-peak QPS is more than 20% above its peak QPS.
+
+    Peak is the weekdays 13:00 to 23:00 UTC window (30% of the month's hours) and everything else is non-peak.
+    A workload that runs overnight, at weekends or in another time zone is busier outside that window, and then the
+    two bands are labelled the wrong way round. The sheet sizes VCU from both figures. This reports it and changes
+    no price.
+    """
+    out = []
+    for region, block in sorted(((workload or {}).get("regions") or {}).items()):
+        search = (block or {}).get("search") or {}
+        peak = (search.get("peak") or {}).get("qps")
+        nonpeak = (search.get("nonpeak") or {}).get("qps")
+        if not peak or not nonpeak or float(peak) <= 0 or float(nonpeak) <= 0:
+            continue
+        ratio = float(nonpeak) / float(peak)
+        if ratio > 1.0 + NONPEAK_EXCEEDS_PEAK_SHARE:
+            out.append((region, (
+                f"Search in {region}: non-peak QPS ({float(nonpeak):,.0f}) is {ratio:.1f} times peak QPS ({float(peak):,.0f}). "
+                "Peak is the fixed window of weekdays 13:00 to 23:00 UTC, so this workload is busier outside it, "
+                "such as overnight, at weekends or in another time zone, and the two bands are labelled the wrong way round. "
+                "The Search sheet sizes VCU from both rates; the price is not changed."
+            )))
+    return out
+
+
 def ingest_basis_limits(workload: dict | None) -> list[tuple[str, str]]:
     """(region, detail) for each region whose average document is the stored size, not the bulk payload."""
     out = []

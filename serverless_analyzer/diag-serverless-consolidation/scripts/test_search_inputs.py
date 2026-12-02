@@ -145,6 +145,40 @@ class AverageDocumentUnitTests(unittest.TestCase):
         self.assertEqual(old["ingest"]["avg_doc_basis"], "stored_size")
 
 
+class NonPeakAbovePeakTests(unittest.TestCase):
+    """Peak is a fixed window (weekdays 13:00 to 23:00 UTC). A region busier outside it is labelled the wrong way round."""
+
+    def workload(self, **regions):
+        return {"regions": {r: {"search": {"peak": {"qps": pk}, "nonpeak": {"qps": npk}}} for r, (pk, npk) in regions.items()}}
+
+    def test_a_region_busier_outside_the_window_is_flagged_with_both_rates(self):
+        limits = si.peak_window_limits(self.workload(**{"us-east-1": (260.0, 501.0)}))
+        self.assertEqual([region for region, _detail in limits], ["us-east-1"])
+        detail = limits[0][1]
+        self.assertIn("260", detail)
+        self.assertIn("501", detail)
+        self.assertIn("1.9", detail)
+        self.assertIn("13:00", detail)
+
+    def test_a_region_that_is_busier_at_peak_or_level_is_not(self):
+        self.assertEqual(si.peak_window_limits(self.workload(**{"us-central1": (167.0, 136.0), "europe-west1": (31.0, 32.0)})), [])
+
+    def test_the_bar_is_twenty_percent_above_peak(self):
+        self.assertEqual(si.NONPEAK_EXCEEDS_PEAK_SHARE, 0.20)
+        self.assertEqual(si.peak_window_limits(self.workload(a=(10.0, 12.0))), [])               # exactly 20%: not over
+        self.assertEqual([r for r, _d in si.peak_window_limits(self.workload(a=(10.0, 12.1)))], ["a"])
+
+    def test_a_missing_or_idle_band_is_not_a_finding(self):
+        self.assertEqual(si.peak_window_limits(self.workload(a=(None, 5.0), b=(5.0, None), c=(0.0, 3.0), d=(3.0, 0.0))), [])
+        self.assertEqual(si.peak_window_limits({"regions": {"a": {"search": {"peak": {"qps": 4.0}}}}}), [])
+        self.assertEqual(si.peak_window_limits({"regions": {"a": {"quote_window_telemetry": {"status": "incomplete"}}}}), [])
+        self.assertEqual(si.peak_window_limits(None), [])
+
+    def test_each_region_is_judged_on_its_own_rates(self):
+        limits = si.peak_window_limits(self.workload(**{"us-east-1": (260.0, 501.0), "us-central1": (167.0, 136.0)}))
+        self.assertEqual([region for region, _detail in limits], ["us-east-1"])
+
+
 class WorkloadTests(unittest.TestCase):
     now = datetime(2026, 11, 23, 9, tzinfo=timezone.utc)
 
