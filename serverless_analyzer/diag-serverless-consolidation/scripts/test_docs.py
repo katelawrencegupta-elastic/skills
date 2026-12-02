@@ -278,6 +278,77 @@ class DocLintTests(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+class PageOrderTests(unittest.TestCase):
+    """canvas-layout.md section 11 lists the pages the renderer emits, in the order it emits them."""
+
+    LAYOUT = SKILL.parent / "k360-account-analysis" / "references" / "canvas-layout.md"
+    # Sections that exist only for some accounts and that no offline fixture exercises.
+    NOT_IN_FIXTURES = {"Search inference, priced as EIS"}
+
+    @staticmethod
+    def _rendered(kind: str) -> dict[str, list[str]]:
+        import re
+        import sys
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import _test_support  # noqa: F401  (puts the renderer on the path)
+        from consolidation import build_consolidation
+        from fixture_loader import CASES, load_case
+        from render_pdf import render_appendix_html, render_consolidation_html
+        render = render_consolidation_html if kind == "consolidation" else render_appendix_html
+        out = {}
+        for name in CASES:
+            account, infra = load_case(name)
+            account["consolidation"] = build_consolidation(account, infra)
+            out[name] = [re.sub("<[^>]+>", "", t) for t in re.findall(r"<section class='sec[^']*'><h2>(.*?)</h2>", render(account))]
+        return out
+
+    def _documented(self, heading: str) -> list[str]:
+        """Bold titles on the numbered lines under a `### <heading>` line of section 11."""
+        import re
+        lines = self.LAYOUT.read_text().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.strip() == f"### {heading}")
+        titles = []
+        for line in lines[start + 1:]:
+            if line.startswith("#"):
+                break
+            m = re.match(r"\d+\. \*\*(.+?)\*\*", line)
+            if m:
+                titles.append(m.group(1))
+        return titles
+
+    @staticmethod
+    def _is_subsequence(part: list[str], whole: list[str]) -> bool:
+        it = iter(whole)
+        return all(any(t == w for w in it) for t in part)
+
+    def test_the_consolidation_pdf_pages_are_documented_in_order(self):
+        documented = self._documented("Consolidation PDF")
+        self.assertTrue(documented, "section 11 has no numbered page list under '### Consolidation PDF'")
+        rendered = self._rendered("consolidation")
+        for case, titles in rendered.items():
+            self.assertEqual([t for t in titles if t not in documented], [], f"{case}: rendered but not documented")
+            self.assertTrue(self._is_subsequence(titles, documented), f"{case}: documented in a different order than rendered: {titles}")
+        seen = {t for titles in rendered.values() for t in titles}
+        self.assertEqual(sorted(set(documented) - seen - self.NOT_IN_FIXTURES), [], "documented but never rendered")
+
+    def test_the_appendix_pages_are_documented_in_order(self):
+        documented = self._documented("Appendix document")
+        for case, titles in self._rendered("appendix").items():
+            self.assertEqual(titles, [t for t in documented if t in titles], case)
+            self.assertEqual([t for t in titles if t not in documented], [], case)
+
+    def test_no_document_numbers_a_page_of_the_consolidation_pdf(self):
+        """The cover starts the second page and can run over, so a page number is wrong somewhere. Name the page."""
+        import re
+        hits = []
+        for path in DOCS + [SKILL.parent / "README.md"]:
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"\b[Pp]ages? [0-9]\b", line):
+                    hits.append(f"{path.name}:{n}")
+        self.assertEqual(hits, [])
+
+
 class NoRetentionDefaultTests(unittest.TestCase):
     """A retention month is measured or absent. No default age or month stands in for it."""
 
