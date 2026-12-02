@@ -91,6 +91,47 @@ class SearchRegionsQuotedWeightTests(unittest.TestCase):
         self.assertTrue(row["warning"])
 
 
+class SensitivityBaselineTests(unittest.TestCase):
+    """The fleet sensitivity starts from the dollar the cover prints, not from the floor."""
+
+    def build(self, whole=True):
+        acc = _quote_account(g28=10, e73=0)
+        _stamp_reconciled_billing(acc)
+        acc["sizing"]["quote_options"] = {"ech_scope": "all", "keep_serverless_spend": True, "min_priced_ecu_pct": 90, "unmeasured": "exclude"}
+        second = {"names": ["b"], "solution": "security", "region": "", "monthly": 40 if whole else None, "annual_year1": 480, "annual_steady_state": 480, "bulk_gb_day": 4}
+        acc["sizing"]["deployment_plan"] = {"bars": [
+            {"label": "Ceiling", "projects": 4, "monthly": 100, "groups": [
+                {"names": ["a"], "solution": "observability", "region": "", "monthly": 60, "annual_year1": 720, "annual_steady_state": 720, "bulk_gb_day": 10},
+                second,
+            ]},
+            {"label": "Floor", "projects": 1, "monthly": 400},
+        ]}
+        return build_consolidation(acc, None)
+
+    def baseline(self, cons):
+        return next(r for r in cons["sensitivity"]["fleet"] if "estimator basis" in r["scenario"])
+
+    def test_the_baseline_row_is_the_one_to_one_headline(self):
+        cons = self.build()
+        self.assertEqual(cons["pricing_model"]["model"], "1to1")
+        floor = cons["pricing_model"]["floor"]["serverless_mo"]
+        self.assertNotEqual(cons["savings"]["serverless_mo"], floor)          # the two differ, so the test means something
+        row = self.baseline(cons)
+        self.assertEqual(row["scale"], 1.0)
+        self.assertEqual(row["serverless_mo"], cons["savings"]["serverless_mo"])
+
+    def test_every_row_says_which_headline_it_scales(self):
+        cons = self.build()
+        self.assertTrue(all(r["basis"] == "1to1" for r in cons["sensitivity"]["fleet"]))
+
+    def test_the_floor_headline_is_unchanged(self):
+        cons = self.build(whole=False)      # a ceiling project with bulk and no price: the headline stays the floor
+        self.assertEqual(cons["pricing_model"]["model"], "floor")
+        row = self.baseline(cons)
+        self.assertEqual(row["serverless_mo"], cons["savings"]["serverless_mo"])
+        self.assertTrue(all(r["basis"] == "floor" for r in cons["sensitivity"]["fleet"]))
+
+
 class EstimatorMonotoneUnderOneToOneTests(unittest.TestCase):
     """A floor that prices above the 1:1 ceiling is a warning when the headline is the ceiling."""
 

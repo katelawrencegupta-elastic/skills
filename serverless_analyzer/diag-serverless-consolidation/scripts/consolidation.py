@@ -263,8 +263,13 @@ def _quote_lines(by_solution: dict, sz: dict) -> list[dict]:
 
 def _sensitivity(acc: dict, sz: dict, by_solution: dict, dom: dict, dominant: str, con: dict,
                  ecu: dict, stored_gb: float, ech_mo: float, ech_window_mo: float,
-                 svls_total_mo: float, ech_comparison_available: bool, fixed_mo: float = 0.0) -> tuple[list[dict], list[dict]]:
-    """Volume sensitivities. The estimator is not re-run: these rows scale one measurement."""
+                 svls_total_mo: float, ech_comparison_available: bool, fixed_mo: float = 0.0,
+                 basis: str | None = None) -> tuple[list[dict], list[dict]]:
+    """Volume sensitivities. The estimator is not re-run: these rows scale one measurement.
+
+    `svls_total_mo` is the serverless dollar the cover prints (with the ML capacity), so the scale-1.0 row is
+    the headline. `basis` says which headline that is, `1to1` or `floor`, and is written on every fleet row.
+    """
     e = ecu
     # ---- sensitivity: volume only. The quote is not re-run.
     dom_gb = float(dom.get("stored_gb") or 0)
@@ -310,6 +315,7 @@ def _sensitivity(acc: dict, sz: dict, by_solution: dict, dom: dict, dominant: st
             "eis_mo": round(eis_usage, 2) if eis_usage else None,
             "save_vs_list_mo": round(ech_mo * k - svl_k, 2) if svl_k is not None and ech_comparison_available else None,
             "note": "Bulk was measured once. This row only scales that measurement." if "illustrative" in label else None,
+            "basis": basis,
         })
 
     return retention_rows, fleet_rows
@@ -934,7 +940,9 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
 
     retention_rows, fleet_rows = _sensitivity(
         acc, sz, by_solution, dom, dominant, con, e, stored_gb, ech_mo, ech_window_mo,
-        svls_total_mo, ech_comparison_available, fixed_mo=ml_eis_mo or 0.0,
+        # The printed headline, not the floor: under 1:1 the two differ, and the baseline row has to be the cover.
+        savings["serverless_mo"] if savings.get("serverless_mo") is not None else svls_total_mo,
+        ech_comparison_available, fixed_mo=ml_eis_mo or 0.0, basis=pricing_model.get("model"),
     )
 
     # ---- architecture: one serverless project per solution per region

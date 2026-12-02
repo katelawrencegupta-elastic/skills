@@ -122,6 +122,8 @@ The headline is decided before the integrity checks run, so they see the number 
 
 The ceiling is the headline only when it is whole. A project at the ceiling that has bulk and no price (a sheet that failed to fill, a missing mix) means the bar's sum is not the one-project-per-deployment price, and the headline stays the floor: `pricing_model.model` is `floor`, `pricing_model.reason` names the projects, and `limits` carries `one_to_one_unpriced`. These do not make the ceiling incomplete, because the headline leaves them out too: a project with no bulk to price, a project in a solution or region the headline did not quote, and a Search project the headline left out. A bar's own `gap` flag is informational. The ceiling is read from its groups.
 
+The fleet sensitivity (`fleet` in the brief) scales the printed headline: its scale-1.0 row is `savings.serverless_mo`, and every other row is that dollar with the Search EIS and the ML capacity held fixed, scaled by the row's ECU ratio. Each row carries `basis`, `1to1` or `floor`, naming the headline it scales. The ECH side of those rows is still the quote-window figure times the scale, not the comparison month.
+
 ## One project, or one pack
 
 ```
