@@ -2,6 +2,18 @@
 
 `DAYS_PER_MONTH` = 30.416. `HOURS_PER_MONTH` = 730, and Observability monthly GB is GB/day × 730 ÷ 24. 730 ÷ 24 is 30.4167, so that monthly GB and 30.416 differ in the fourth decimal. Two raw-to-metered expansions exist and they are not the same number. `O11Y_METER_FACTOR` = 1.595 is the Observability blend and is applied only to a K360 raw rate, never to diagnostic bulk. `SECURITY_EXPANSION` = 1.66 is the Security sheet's own factor; the quote reads the live ratio G5 ÷ G4 from the copy rather than trusting that constant, so a template that changes it is still priced correctly. The 1.66 constant is used only by `diag_inputs.py`, which prints inputs and does not quote dollars. Every quoted project uses rows from `sizing_from_diags.json` for deployments that billed in the quote window, the last 90 billed days by default. An unmeasured age is left out of the recorded weighted age and never blocks a quote.
 
+## Deployment keys
+
+Cloud Tracker names are not unique: two deployments can share a name, and one can be renamed. Over 30 days the billing index holds more distinct `deployment.id` values than `deployment.name` values (259,052 against 252,396), and index telemetry more again. The org report therefore groups every aggregation on `deployment.id` and keys each deployment by a label made from it: the name when no other id has it, and `name [id8]` (the first 8 characters of the id) for every id that shares one. A renamed deployment is one id and takes its latest name, so its earlier name stops being a second deployment. The report is stamped `deployment_key` `id`, carries each deployment's `id`, and maps every label to its id in `deployment_ids`.
+
+Everything keyed by a deployment name keeps working, because the key is now unique. Three things read the id directly:
+
+- **Bundles** are matched on the deployment id. A bundle of the same name and another id is another deployment's. A bundle that carries no id, or a report that carries no deployment id, is matched on the name as before.
+- **`--exclude-deployment <id>`** is turned into its label through `deployment_ids`, so it removes that deployment and not the others that share its name. Monitoring clusters are resolved to ids the same way.
+- **The inventory index** has no `deployment.id`, so it enriches only a deployment whose name one id carries.
+
+A report fetched before the stamp existed has no ids. It is read as grouped on the name, matches bundles on the name, and records limit `deployment_key_is_name`.
+
 ## Active deployments
 
 A deployment is on the quote when its billing ECU in the quote window is above zero. The window is `--lookback-days`, 90 by default. The window ends on the last day with a positive total. Trailing days with no bill are left out. A partial calendar month is not the window. Deployments with no bill in that window are counted and then left out of the sizing. Their last telemetry snapshot is not added to stored GB and is not converted to GB/day. A sibling that billed in the window keeps its own current size. The old snapshot is not added on top.
@@ -91,7 +103,7 @@ A step that ran degraded is a limit too, not a line on the terminal. `run_consol
 | `consolidation_failed` | Building the consolidation raised; no quote was produced |
 | `ml_node_ecu_unverified` | ML-node ECU was not carried to the serverless total |
 | `missing_diagnostics` | An active deployment has no diagnostic bundle. It adds no ingest and no stored GB, and its bill is out of the comparison |
-| `duplicate_deployment_names` | More than one bundle or deployment carries one name. Bundles, exclusions and billing are matched by name, so one bundle can be counted twice or one dropped. Re-keying on the id is not done |
+| `duplicate_deployment_names` | More than one deployment carries one name in an org report that carries no deployment ids, or a bundle and a deployment are otherwise ambiguous. Such a report is grouped on the name, so two deployments that share one are a single series, and bundles and exclusions are matched on the name: one bundle can be counted twice or one dropped. A report with a `deployment_key` of `id` cannot raise it, because its names are unique labels (see `deployment_key_is_name`) |
 | `retention_unmeasured` | Bulk on a deployment with no measured retention age. It is left out of the measured-age record, which does not enter the price |
 | `short_diagnostic_window` | A bundle's nodes were up under two days, so its bulk rate is measured over a short window |
 | `bulk_rate_fallback` | Some bulk was rated without an ILM write phase: a data stream lifecycle, or a dated index written by name |
@@ -104,6 +116,7 @@ A step that ran degraded is a limit too, not a line on the terminal. `run_consol
 | `retention_unaged` | Some store has no ILM delete phase and no data-stream retention. It is left out of the retention average, with no default age |
 | `search_proxy_workload_missing` | Search in a region was not priced: the proxy logs returned no external traffic for its Search deployments, the logs could not be read after retries, or the bundles show no documents to size an average document from (a missing bulk rate alone no longer drops a region: see `search_ingest_unmeasured`). The note names the region and the reason. Other regions still price |
 | `search_ingest_unmeasured` | A Search region's bundles measured no bulk rate (plain indices, no data stream, write alias or rollover). Its traffic is measured from the proxy logs and its average document from store over documents, and ingest is set to a floor of 0.01 docs/s, so the price understates any real ingest |
+| `deployment_key_is_name` | Medium. The org report this run reused was grouped on the deployment name, not the deployment id (it has no `deployment_key` stamp, and no deployment carries an `id`). Two deployments that share a name are one series in it, so they cannot be told apart, and bundles are matched on the name. Re-fetch the org report: it then groups every aggregation on `deployment.id` and keys each deployment by a label made unique from it |
 | `search_docs_rate_from_stored_size` | Medium. A Search region's bundles carry no per-index indexed-document counter (a bundle parsed before the counter was read, or a diagnostic without it), so its average document is the stored size, which is compressed, and docs/s divides the uncompressed bulk rate by it. docs/s is then biased by the index's compression ratio, and what the estimator prices per document is too; bytes per second are unaffected. Pull fresh bundles to measure it |
 | `region_swapped` | US ECH deployments are quoted in a different region of the same provider because Serverless is not offered in their own |
 | `region_table_stale` | The Serverless regions table was read more than 30 days before the run and it moved or kept a deployment, so a region added to the page since would change the quote. Refresh `serverless_regions.py`. `--preflight` shows the table's age on every run |

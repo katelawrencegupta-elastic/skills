@@ -564,7 +564,7 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_diagnostic_fields_override_conflicting_tracker_measurements_and_record_sources(self):
         acc = {
             "solutions": {"by_deployment": [{
-                "name": "measured", "platform": "ech", "solution": "observability",
+                "name": "measured", "id": "c" * 32, "platform": "ech", "solution": "observability",
                 "gb": 999, "daily_raw_gb": 888, "retention_days": 777,
                 "logs_gb_day": 300, "metrics_gb_day": 400, "ecu": 120,
             }], "totals": {"observability": {}, "security": {}, "search": {}}},
@@ -573,7 +573,7 @@ class ReviewRegressionTests(unittest.TestCase):
             "ecu": {"total_lookback": 456},
             "workload": {"ingest": {"docs_per_sec": 7}},
         }
-        row = {"name": "measured", "store_gb": 12, "bulk_gb_day": 2, "retention_days": 30,
+        row = {"name": "measured", "id": "c" * 32, "store_gb": 12, "bulk_gb_day": 2, "retention_days": 30,
                "retention_days_metrics": 10, "retention_index_count": 40, "retention_index_days_sum": 1200.0,
                "retention_index_age_bytes": 30 * 12e9, "retention_index_bytes": 12e9,
                "bulk_mix": {"logs": 1.0, "k8s_logs": 0.2, "metrics": 0.5, "traces": 0.5}}

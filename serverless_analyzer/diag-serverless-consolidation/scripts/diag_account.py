@@ -30,6 +30,11 @@ from constants import DAYS_PER_MONTH, RETENTION_UNAGED_MAX_SHARE
 from serverless_regions import is_us_region, serverless_supports, us_alternative
 
 
+def _bundle_key(row: dict) -> str:
+    """What identifies a bundle: its deployment id, else its name. Two bundles can share a name."""
+    return str(row.get("id") or row.get("name") or "")
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
@@ -278,12 +283,24 @@ def apply_diagnostics(
     out = copy.deepcopy(acc)
     by_exact = {r["name"]: r for r in rows if r.get("name")}
     by_norm = {_norm(r["name"]): r for r in rows if r.get("name")}
+    by_id = {str(r["id"]).lower(): r for r in rows if r.get("id")}
+    # A bundle that carries no id can only be matched on its name.
+    no_id = [r for r in rows if r.get("name") and not r.get("id")]
+    no_id_exact = {r["name"]: r for r in no_id}
+    no_id_norm = {_norm(r["name"]): r for r in no_id}
     used: set[str] = set()
 
-    def match(name: str) -> dict | None:
-        hit = by_exact.get(name) or by_norm.get(_norm(name))
-        if hit and hit.get("name"):
-            used.add(hit["name"])
+    def match(name: str, dep_id: str | None = None) -> dict | None:
+        """The bundle of a deployment: on its id when the report carries one, else on its name.
+
+        A name is not unique, so with an id a bundle of the same name and another id is another deployment's.
+        """
+        if dep_id:
+            hit = by_id.get(str(dep_id).lower()) or no_id_exact.get(name) or no_id_norm.get(_norm(name))
+        else:
+            hit = by_exact.get(name) or by_norm.get(_norm(name))
+        if hit and _bundle_key(hit):
+            used.add(_bundle_key(hit))
         return hit
 
     sz = out.setdefault("sizing", {})
@@ -310,6 +327,7 @@ def apply_diagnostics(
     unsupported_region: list[dict] = []
     region_swaps: list[dict] = []
     region_bundles: list[str] = []
+    skipped_keys: set[str] = set()      # the bundles of inactive and unsupported-region deployments, by id else name
     for dep in (out.get("solutions") or {}).get("by_deployment") or []:
         if dep.get("platform") == "serverless":
             continue
@@ -329,9 +347,10 @@ def apply_diagnostics(
             elif serverless_supports(prov, reg) is False:
                 # Elastic Cloud Serverless is not offered in this region. The workload stays on ECH:
                 # no ingest and no stored GB go to the estimators, and the ECH bill is not compared.
-                hit = match(name)
+                hit = match(name, dep.get("id"))
                 if hit:
                     region_bundles.append(hit["name"])
+                    skipped_keys.add(_bundle_key(hit))
                 dep["k360_gb"] = dep.get("gb")
                 dep["gb"] = 0.0
                 dep["daily_raw_gb"] = 0.0
@@ -350,9 +369,10 @@ def apply_diagnostics(
         if use_active and name not in active_names:
             inactive += 1
             dropped_gb += float(dep.get("gb") or 0)
-            hit = match(name)
+            hit = match(name, dep.get("id"))
             if hit:
                 inactive_bundles.append(hit["name"])
+                skipped_keys.add(_bundle_key(hit))
             dep["gb"] = 0.0
             dep["daily_raw_gb"] = 0.0
             dep["retention_days"] = 0
@@ -366,7 +386,7 @@ def apply_diagnostics(
                 "region": "cloud_tracker_infrastructure",
             }
             continue
-        hit = match(name)
+        hit = match(name, dep.get("id"))
         if hit:
             matched += 1
             dep["gb"] = round(float(hit.get("store_gb") or 0), 2)
@@ -519,14 +539,14 @@ def apply_diagnostics(
         if src and src.get("ingest_source") == "diagnostics":
             row["data_stored_gb"] = src.get("gb")
             row["field_sources"]["data_stored_gb"] = "diagnostics"
-    unmatched_diags = [r.get("name") for r in rows if r.get("name") not in used]
-    skipped_bundles = set(inactive_bundles) | set(region_bundles)
-    _known = [(float(r.get("store_gb") or 0), r.get("retention_known_share")) for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles]
+    unmatched_diags = [r.get("name") for r in rows if _bundle_key(r) not in used]
+    skipped_bundles = skipped_keys
+    _known = [(float(r.get("store_gb") or 0), r.get("retention_known_share")) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles]
     _store = sum(gb for gb, _share in _known)
     unaged_share = None
     if _store > 0 and all(share is not None for _gb, share in _known):
         unaged_share = round(sum(gb * (1.0 - float(share)) for gb, share in _known) / _store, 4)
-    active_rows = [r for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles]
+    active_rows = [r for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles]
     # Every row with store that has no retention age, including a `policy` row that stayed inside
     # the threshold. Counting it as policy-aged must not hide the store the average leaves out.
     unaged_retention_rows = [
@@ -575,7 +595,7 @@ def apply_diagnostics(
         "unmatched_diagnostics": unmatched_diags[:12],
         "short_uptime": short,
         "bulk_gb_day": round(bulk_sum, 2),
-        "store_gb": round(sum(float(r.get("store_gb") or 0) for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles), 2),
+        "store_gb": round(sum(float(r.get("store_gb") or 0) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles), 2),
         "snapshot_gb": round(snapshot_gb, 2),
         "retention_unmeasured": no_age,
         "retention_unaged": unaged_retention_rows[:12],
@@ -644,10 +664,27 @@ def apply_diagnostics(
         ],
     }
     limitations = []
-    duplicate_names = sorted(set(repeated_names(r.get("name") for r in rows)) | set(repeated_names(
-        d.get("name") for d in (out.get("solutions") or {}).get("by_deployment") or []
+    ech_deployments = [
+        d for d in (out.get("solutions") or {}).get("by_deployment") or []
         if isinstance(d, dict) and d.get("platform") != "serverless"
-    )))
+    ]
+    # With a deployment id on every deployment a bundle is matched on the id, so two bundles that share a name are
+    # two deployments and not a collision. The deployment names are labels made unique from the id.
+    ids_known = bool(ech_deployments) and all(d.get("id") for d in ech_deployments)
+    duplicate_names = sorted(
+        set(repeated_names(d.get("name") for d in ech_deployments))
+        | (set() if ids_known else set(repeated_names(r.get("name") for r in rows)))
+    )
+    if ech_deployments and not any(d.get("id") for d in ech_deployments):
+        limitations.append({
+            "code": "deployment_key_is_name",
+            "detail": (
+                "The org report this run reused was grouped on the deployment name, not the deployment id, so two "
+                "deployments that share a name are one series in it and cannot be told apart here. Re-fetch the org "
+                "report to key every deployment on its id."
+            ),
+            "severity": "medium",
+        })
     if duplicate_names:
         limitations.append({
             "code": "duplicate_deployment_names", "count": len(duplicate_names), "names": duplicate_names[:12],
@@ -788,7 +825,7 @@ def apply_diagnostics(
             "No retention age could be ascertained for any index, so no month was written and Observability and Security "
             "were not quoted. Pass --retention-days to quote them at a month you know."
         )
-    restart_gb = sum(float(r.get("bulk_restart_gb_day") or 0) for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles)
+    restart_gb = sum(float(r.get("bulk_restart_gb_day") or 0) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles)
     if restart_gb > 0 and bulk_sum > 0 and restart_gb / bulk_sum > 0.05:
         notes.append(
             f"Primary shards of write indices restarted or moved after those indices were created, so their bulk counter is younger than the "

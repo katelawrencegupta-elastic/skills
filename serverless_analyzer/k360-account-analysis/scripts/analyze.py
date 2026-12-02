@@ -770,6 +770,12 @@ def storage_section(org: dict, cloud: dict) -> dict:
     }
 
 
+def deployment_key_of(org: dict) -> str:
+    """How the org report keyed its deployments: `id` (grouped on deployment.id, names made unique from it) or
+    `name`. A report fetched before the stamp existed was grouped on the name."""
+    return "id" if (org or {}).get("deployment_key") == "id" else "name"
+
+
 def solutions_section(org: dict, infra: dict | None) -> dict:
     items = (org.get("deployments") or {}).get("items") or []
     stor = {s["name"]: float(s.get("data_stored_gb") or 0) for s in (org.get("storage") or {}).get("by_deployment") or []}
@@ -814,6 +820,7 @@ def solutions_section(org: dict, infra: dict | None) -> dict:
         rows.append(
             {
                 "name": d["name"],
+                "id": d.get("id"),
                 "solution": sol,
                 "method": method,
                 "platform": d.get("platform"),
@@ -1758,6 +1765,7 @@ def build_account(org: dict, infra: dict | None, *, when: date | None = None, re
             "date": when.isoformat(),
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
             "lookback": org.get("range"),
+            "deployment_key": deployment_key_of(org),
             "org": {k: v for k, v in (org.get("organization") or {}).items() if k in ("id", "ids", "AE", "ARR", "segment", "geo", "region", "contract", "customer_type")},
             "license": org.get("license"),
         }

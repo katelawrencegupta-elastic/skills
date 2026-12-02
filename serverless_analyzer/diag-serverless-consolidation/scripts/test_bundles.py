@@ -479,6 +479,98 @@ class SeriesRateTests(unittest.TestCase):
         self.assertEqual(ingest_kind("orders-000007"), "logs")
 
 
+class DeploymentIdMatchTests(unittest.TestCase):
+    """Bundles are matched on the deployment id. A name is not unique, so two deployments can share one."""
+
+    A = "a" * 32
+    B = "b" * 32
+
+    def account(self, deps):
+        """deps: (label, id or None). The labels are what the org report keys a deployment by."""
+        return {
+            "deployments": {"active": {"month": "2026-10", "names": [label for label, _id in deps]}},
+            "cloud": {"by_deployment": [{"name": label, "provider": "AWS", "region": "us-east-1"} for label, _id in deps]},
+            "solutions": {"by_deployment": [
+                {"name": label, "id": dep_id, "solution": "observability", "platform": "ech", "gb": 10, "ecu": 1}
+                for label, dep_id in deps
+            ], "totals": {}},
+            "sizing": {"consolidated": {}}, "storage": {},
+        }
+
+    def row(self, name, dep_id, bulk):
+        return {"name": name, "id": dep_id, "bulk_gb_day": bulk, "store_gb": 10.0, "retention_days": 30}
+
+    def apply(self, deps, rows):
+        from diag_account import apply_diagnostics
+        out = apply_diagnostics(self.account(deps), rows, {label for label, _id in deps})
+        by = {d["name"]: d for d in out["solutions"]["by_deployment"]}
+        return out, by
+
+    def test_two_deployments_with_one_name_each_get_their_own_bundle(self):
+        out, by = self.apply(
+            [("prod [aaaaaaaa]", self.A), ("prod [bbbbbbbb]", self.B)],
+            [self.row("prod", self.A, 5.0), self.row("prod", self.B, 7.0)],
+        )
+        self.assertEqual(by["prod [aaaaaaaa]"]["daily_raw_gb"], 5.0)
+        self.assertEqual(by["prod [bbbbbbbb]"]["daily_raw_gb"], 7.0)
+        self.assertEqual(by["prod [aaaaaaaa]"]["deployment_id"], self.A)
+        self.assertEqual(by["prod [bbbbbbbb]"]["deployment_id"], self.B)
+        diag = out["sizing"]["diagnostics"]
+        self.assertEqual(diag["unmatched_diagnostics"], [])
+        self.assertNotIn("duplicate_deployment_names", [row.get("code") for row in diag["estimation_limits"]])
+
+    def test_a_bundle_with_the_same_name_and_another_id_is_not_this_deployments(self):
+        out, by = self.apply([("prod", self.A)], [self.row("prod", self.B, 9.0)])
+        self.assertNotEqual(by["prod"].get("ingest_source"), "diagnostics")
+        self.assertEqual(out["sizing"]["diagnostics"]["unmatched_diagnostics"], ["prod"])
+
+    def test_a_bundle_that_carries_no_id_is_matched_on_its_name(self):
+        out, by = self.apply([("prod", self.A)], [{"name": "prod", "bulk_gb_day": 4.0, "store_gb": 10.0, "retention_days": 30}])
+        self.assertEqual(by["prod"]["daily_raw_gb"], 4.0)
+
+    def test_a_report_with_no_deployment_ids_still_matches_on_the_name(self):
+        out, by = self.apply([("prod", None)], [self.row("prod", self.A, 6.0)])
+        self.assertEqual(by["prod"]["daily_raw_gb"], 6.0)
+
+    def test_each_bundle_is_counted_once_in_the_store_total(self):
+        out, _by = self.apply(
+            [("prod [aaaaaaaa]", self.A), ("prod [bbbbbbbb]", self.B)],
+            [self.row("prod", self.A, 5.0), self.row("prod", self.B, 7.0)],
+        )
+        self.assertEqual(out["sizing"]["diagnostics"]["store_gb"], 20.0)
+
+    def test_a_report_grouped_on_the_name_says_so(self):
+        out, _by = self.apply([("prod", None)], [self.row("prod", self.A, 6.0)])
+        codes = [row.get("code") for row in out["sizing"]["diagnostics"]["estimation_limits"]]
+        self.assertIn("deployment_key_is_name", codes)
+        out, _by = self.apply([("prod", self.A)], [self.row("prod", self.A, 6.0)])
+        self.assertNotIn("deployment_key_is_name", [row.get("code") for row in out["sizing"]["diagnostics"]["estimation_limits"]])
+
+
+class AccountAnalysisCarriesTheIdTests(unittest.TestCase):
+    """The org report's deployment id has to reach the rows this skill matches bundles on."""
+
+    ORG = {
+        "deployments": {"items": [
+            {"name": "prod [aaaaaaaa]", "id": "a" * 32, "ecu": 10.0, "version": "8.15.0", "template": "x", "platform": "ech"},
+            {"name": "prod [bbbbbbbb]", "id": "b" * 32, "ecu": 5.0, "version": "8.15.0", "template": "x", "platform": "ech"},
+        ]},
+        "storage": {"by_deployment": []},
+    }
+
+    def test_each_solution_row_carries_its_deployment_id(self):
+        import _test_support  # noqa: F401  (puts the account-analysis scripts on the path)
+        import analyze
+        rows = analyze.solutions_section(self.ORG, None)["by_deployment"]
+        self.assertEqual({r["name"]: r["id"] for r in rows}, {"prod [aaaaaaaa]": "a" * 32, "prod [bbbbbbbb]": "b" * 32})
+
+    def test_the_stamp_reaches_the_account_meta(self):
+        import _test_support  # noqa: F401
+        import analyze
+        self.assertEqual(analyze.deployment_key_of({"deployment_key": "id"}), "id")
+        self.assertEqual(analyze.deployment_key_of({}), "name")      # a report fetched before the stamp was grouped on the name
+
+
 class BulkCounterTests(unittest.TestCase):
     """The bulk bytes and the indexed documents of the same indices, for Search's average document."""
 

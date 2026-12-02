@@ -347,7 +347,7 @@ def auto_exclude_monitoring(args, env: dict, org: dict, acc: dict) -> list[str]:
     names = monitoring_names(d.get("name") for d in rows if d.get("platform") != "serverless")
     if not names:
         return []
-    ids, unresolved = ids_for_names(names, load_id_to_name(args, env, org, None, names))
+    ids, unresolved = ids_for_names(names, load_id_to_name(args, env, org, None, names), org.get("deployment_ids"))
     if unresolved:
         print(f"WARN: no deployment id for monitoring cluster(s) {', '.join(unresolved)}: they are left out of billing and the plan, but a bundle on disk for them is not skipped. Pass --exclude-deployment <id> to be sure.", file=sys.stderr)
     merged = list(getattr(args, "exclude_ids", None) or [])
@@ -471,7 +471,8 @@ def prepare_account(args):
         from exclusions import apply_exclusions, run_key_suffix
         excluded = args.excluded = resolve_excluded(args, env, org, exclude_ids or [])
         # A monitoring cluster with no resolvable id is still removed, by name.
-        have = {e["name"] for e in excluded}
+        label_by_id = {str(i).lower(): label for label, i in (org.get("deployment_ids") or {}).items()}
+        have = {e["name"] for e in excluded} | {label_by_id.get(str(e.get("id") or "").lower()) for e in excluded}
         excluded += [{"id": None, "name": n, "reason": "monitoring cluster"} for n in auto_names if n not in have]
         for e in excluded:
             if e["name"] in auto_names:

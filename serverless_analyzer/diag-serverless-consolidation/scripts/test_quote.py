@@ -842,6 +842,40 @@ class ExcludeDeploymentTests(unittest.TestCase):
         self.assertEqual(acc["storage"]["size_gaps"], [])
         self.assertEqual(acc["meta"]["excluded_deployments"]["deployments"][0]["name"], "drop")
 
+    def test_an_excluded_id_removes_its_own_label_not_the_deployment_that_shares_its_name(self):
+        from exclusions import apply_exclusions
+        acc = self._acc()
+        a, b = "a" * 32, "b" * 32
+        acc["deployments"]["active"]["names"] = ["prod [aaaaaaaa]", "prod [bbbbbbbb]"]
+        acc["deployments"]["top"] = [{"name": "prod [aaaaaaaa]"}, {"name": "prod [bbbbbbbb]"}]
+        acc["solutions"]["by_deployment"] = [{"name": "prod [aaaaaaaa]", "platform": "ech"}, {"name": "prod [bbbbbbbb]", "platform": "ech"}]
+        acc["storage"] = {"by_deployment": [{"name": "prod [aaaaaaaa]"}, {"name": "prod [bbbbbbbb]"}], "size_gaps": []}
+        org = {"deployment_ids": {"prod [aaaaaaaa]": a, "prod [bbbbbbbb]": b},
+               "monthly": {"by_deployment": {"prod [bbbbbbbb]": {"months": ["2026-09", "2026-10", "2026-11"], "ecu": [40.0, 25.0, 10.0]}}}}
+        # The manifest and the admin list know the deployment by its name, which both share.
+        rec = apply_exclusions(acc, org, [{"id": b, "name": "prod"}])
+        self.assertEqual([d["name"] for d in acc["solutions"]["by_deployment"]], ["prod [aaaaaaaa]"])
+        self.assertEqual(acc["deployments"]["active"]["names"], ["prod [aaaaaaaa]"])
+        self.assertEqual(acc["ecu"]["monthly"]["totals"], [60.0, 75.0, 40.0])
+        self.assertEqual(rec["ecu_removed_over_lookback"], 75.0)
+
+    def test_a_report_without_the_id_map_still_excludes_by_name(self):
+        from exclusions import apply_exclusions
+        acc = self._acc()
+        apply_exclusions(acc, {"monthly": {"by_deployment": {}}}, [{"id": "a" * 32, "name": "drop"}])
+        self.assertEqual([d["name"] for d in acc["solutions"]["by_deployment"]], ["keep"])
+
+    def test_monitoring_clusters_are_resolved_to_ids_through_their_labels(self):
+        from exclusions import ids_for_names
+        a, b = "a" * 32, "b" * 32
+        labels = {"monitoring [aaaaaaaa]": a, "monitoring [bbbbbbbb]": b, "solo-monitoring": "c" * 32}
+        ids, unresolved = ids_for_names(list(labels), {a: "monitoring", b: "monitoring", "c" * 32: "solo-monitoring"}, labels)
+        self.assertEqual(sorted(ids), sorted(labels.values()))
+        self.assertEqual(unresolved, [])
+        # With no map (an old report) a name shared by several deployments still gives every id.
+        ids, unresolved = ids_for_names(["monitoring"], {a: "monitoring", b: "monitoring"})
+        self.assertEqual(sorted(ids), [a, b])
+
     def test_diagnostics_rows_of_excluded_ids_are_not_parsed(self):
         import admin_diags
         self.assertIn("exclude_ids", admin_diags.parse_diagnostics.__code__.co_varnames)
