@@ -45,6 +45,52 @@ def _cover_pages(html: str) -> str:
     return "<section class='sec newpage'>".join([parts[0], *wanted])
 
 
+class SearchRegionsQuotedWeightTests(unittest.TestCase):
+    """A Search region with no read-back is part of the fleet the quote does not represent."""
+
+    BASE = [
+        {"check": "Retention month", "score": 1.0, "passed": True},
+        {"check": "Retention basis", "score": 1.0, "passed": True},
+        {"check": "Bundle coverage", "score": 1.0, "passed": True},
+        {"check": "Priced share", "score": 1.0, "passed": True},
+        {"check": "Search EIS data", "score": 1.0, "passed": True},
+    ]
+
+    def regions(self, quoted_gb, left_out_gb):
+        from quote_checks import _search_regions_row
+        return _search_regions_row([
+            {"region": "aws-us-east-1", "kind": "quoted", "stored_gb": quoted_gb},
+            {"region": "aws-eu-west-1", "kind": "unquoted", "stored_gb": left_out_gb},
+        ])
+
+    def test_the_check_is_weighted_with_the_other_coverage_checks(self):
+        from constants import CONFIDENCE_WEIGHTS
+        self.assertEqual(CONFIDENCE_WEIGHTS["Search regions quoted"], CONFIDENCE_WEIGHTS["Bundle coverage"])
+
+    def test_an_unquoted_region_lowers_the_score_and_is_named_as_a_driver(self):
+        from quote_checks import confidence
+        before = confidence(self.BASE)
+        row = self.regions(quoted_gb=200.0, left_out_gb=400.0)   # a third of the Search store was quoted
+        self.assertAlmostEqual(row["score"], 1 / 3, places=3)
+        after = confidence(self.BASE + [row])
+        self.assertLess(after["score"], before["score"])
+        driver = next(d for d in after["drivers"] if d["check"] == "Search regions quoted")
+        self.assertEqual(driver["weight"], 3)
+        self.assertGreater(driver["cost"], 0)
+        self.assertEqual(after["checks_counted"], before["checks_counted"] + 1)
+
+    def test_one_region_or_every_region_quoted_changes_nothing(self):
+        from quote_checks import _search_regions_row, confidence
+        row = _search_regions_row([{"region": "aws-us-east-1", "kind": "quoted", "stored_gb": 100.0}])
+        self.assertIsNone(row["score"])
+        self.assertEqual(confidence(self.BASE + [row]), confidence(self.BASE))
+
+    def test_it_still_warns_and_never_fails_the_quote(self):
+        row = self.regions(quoted_gb=200.0, left_out_gb=400.0)
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+
+
 class EstimatorMonotoneUnderOneToOneTests(unittest.TestCase):
     """A floor that prices above the 1:1 ceiling is a warning when the headline is the ceiling."""
 

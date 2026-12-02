@@ -305,7 +305,7 @@ Two different questions were answered by one number. `integrity.passed` says whe
 
 | Weight | Checks | Why |
 |---|---|---|
-| 3 | Retention month, Retention basis, Bundle coverage, Priced share | Sets the price. Retention drives the estimator's retained-data ladder; coverage and priced share decide how much of the fleet the quote represents at all |
+| 3 | Retention month, Retention basis, Bundle coverage, Priced share, Search regions quoted | Sets the price. Retention drives the estimator's retained-data ladder; coverage, priced share and the Search regions quoted decide how much of the fleet the quote represents at all |
 | 2 | Rated ingest, Region fidelity, Search EIS data, Rate window, Billing window | Changes the price by a bounded amount: ingest the rate did not see, a substitute region's differential, an EIS line, the window a rate or a comparison was measured over |
 | 1 | Counter age | A flag beside a figure that was still measured |
 
