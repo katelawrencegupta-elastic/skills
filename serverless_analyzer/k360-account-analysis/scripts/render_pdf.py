@@ -1303,6 +1303,8 @@ body.consolidation .sec.newpage .rec .e,
 body.consolidation .sec.newpage .rec .docs { margin-top: 2px; }
 body.consolidation .sec.newpage ul.notes.cols3 { font-size: 10.5px; line-height: 1.25; column-gap: 12px; }
 body.consolidation .sec.newpage ul.notes.cols5 { font-size: 9px; line-height: 1.2; column-gap: 10px; margin: 4px 0 4px 14px; }
+body.consolidation .sec.newpage .card td { font-size: 11px; line-height: 1.15; padding: 1px 7px; }
+body.consolidation .sec.newpage .card th { font-size: 10px; padding: 2px 7px; }
 body.consolidation .sec.newpage ul.notes.cols4 { font-size: 9.5px; line-height: 1.2; column-gap: 10px; margin: 4px 0 4px 14px; }
 """
 
@@ -2244,18 +2246,134 @@ def _support_uplift_cover(acc: dict, c: dict) -> str:
         f"of which {usd(x['uplift_mo'])} is support ({'still ' + usd(x['gap_without_support_mo']) + ' above' if x['gap_without_support_mo'] > 0 else 'ECH is ' + usd(-x['gap_without_support_mo']) + ' higher without it'})"
         for x in d[:4]
     ) + ("" if len(d) <= 4 else f"; {len(d) - 4} more")
-    tier_note = (
-        f"The tier was set with --support {esc(found['tier'])}; it is not read from the account."
-        if (acc.get("sizing") or {}).get("support_tier_set")
-        else f"The tier is the sizing's default (Premium, priced as Enterprise), not read from the account; pass --support to change it."
-    )
+    sizing = acc.get("sizing") or {}
+    if sizing.get("support_tier_set"):
+        tier_note = f"The tier was set with --support {esc(found['tier'])}."
+    elif sizing.get("support_tier_source") == "K360 plan":
+        tier_note = f"The tier is the account's K360 plan, {esc(found['tier'])}; --support overrides it."
+    else:
+        tier_note = "The tier is the sizing's default (Premium, priced as Enterprise): K360 gave no plan. --support sets it."
     body = (
         f"{len(d)} {'deployments cost' if len(d) != 1 else 'deployment costs'} more on serverless mainly because the estimator adds "
-        f"{esc(found['tier'])} support at {pct}% on top of the whole serverless price, and the ECH figure is the K360 billed cost with no support line added. "
-        f"Support is {usd(found['uplift_mo'])}/mo of the {usd(found['gap_mo'])}/mo these deployments cost above ECH. {named}. "
-        f"{tier_note} Confirm it, and confirm whether the ECH rate already includes support, before presenting the increase as a platform cost difference."
+        f"{esc(found['tier'])} support at {pct}% to the whole price; the ECH figure is the K360 billed cost with no support line. "
+        f"Support is {usd(found['uplift_mo'])} of the {usd(found['gap_mo'])}/mo these deployments cost above ECH. {named}. "
+        f"{tier_note} Confirm whether the ECH rate already includes support before presenting this as a platform cost difference."
     )
     return callout(f"Why serverless costs more here: {found['tier']} support adds {pct}%", body, "warning")
+
+
+def ech_stack_shares(acc: dict, c: dict) -> list[tuple[str, float, str]] | None:
+    """What the ECH bill is made of, as shares of one month: (name, share, colour). None when it is not known.
+
+    K360 gives the composition for the whole lookback, not month by month, so every month is split at that mix.
+    Data transfer is the data-transfer meters' share of the non-capacity bill. The rest of it is snapshots and other.
+    """
+    comp = (c or {}).get("ech_composition") or {}
+    tiers, fixed, ml, non_cap = (float(comp.get(k) or 0) for k in ("data_tiers_mo", "fixed_overhead_mo", "ml_nodes_mo", "non_capacity_mo"))
+    total = tiers + fixed + ml + non_cap
+    if total <= 0:
+        return None
+    rows = [t for t in ((acc.get("cloud") or {}).get("non_capacity") or []) if isinstance(t, dict)]
+    nc_total = sum(float(t.get("ecu") or 0) for t in rows)
+    transfer = non_cap * sum(float(t.get("ecu") or 0) for t in rows if str(t.get("type")).startswith("data-transfer")) / nc_total if nc_total > 0 else 0.0
+    parts = [
+        ("ECH capacity", tiers, "#0B64DD"),
+        ("ECH fixed overhead", fixed, "#48A0FF"),
+        ("ECH ML nodes", ml, "#00BFB3"),
+        ("ECH data transfer", transfer, "#007A73"),
+        ("ECH snapshots, other", non_cap - transfer, "#153385"),
+    ]
+    return [(name, v / total, color) for name, v, color in parts if v / total > 0.0005]
+
+
+def serverless_stack(c: dict, serverless_mo: float, support_label: str) -> list[tuple[str, float, str]] | None:
+    """The serverless estimate split by the estimator's own cost lines: (name, $/mo, colour). None when it cannot be.
+
+    Summed over the one-project-per-deployment sheets. The ML capacity carried over is its own piece, and whatever is
+    left is named, never spread over the lines. None when the lines add to more than the estimate.
+    """
+    sheets = [e for e in ((c or {}).get("one_to_one_estimates") or []) if isinstance(e, dict) and e.get("components")]
+    if not sheets:
+        return None
+    total = lambda key: round(sum(float((e["components"] or {}).get(key) or 0) for e in sheets), 2)  # noqa: E731
+    parts = [
+        ("Search VCU", total("search_monthly"), "#F04E98"),
+        ("Ingest", total("ingest_monthly"), "#F5A700"),
+        ("Storage", total("storage_monthly"), "#C78A00"),
+        (support_label, total("support_monthly"), "#BD271E"),
+        ("ML / EIS carried over", round(float(((c or {}).get("ml_eis_carryover") or {}).get("monthly") or 0), 2), "#9170B8"),
+    ]
+    rest = float(serverless_mo) - sum(v for _n, v, _c in parts)
+    if rest < -1.0:
+        return None
+    if rest > 1.0:
+        parts.append(("Other serverless", round(rest, 2), "#98A2B3"))
+    return [p for p in parts if p[1] > 0.5]
+
+
+def _text_on(color: str) -> str:
+    """White text on a dark fill, dark text on a light one."""
+    h = color.lstrip("#")
+    try:
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return "#fff"
+    return "#1A1C21" if 0.299 * r + 0.587 * g + 0.114 * b > 150 else "#fff"
+
+
+def hstack_chart(rows: list[tuple[str, str]], series: list[tuple[str, list[float]]], colors: list[str], *,
+                 width: int = 940, label_w: int = 178, bar_h: int = 30, gap: int = 10, min_label_px: float = 44.0) -> str:
+    """One horizontal bar per row, each stacked by what it is made of, all on one dollar scale.
+
+    A segment is labelled with its dollars when it is wide enough to hold them. The row's total is at the end of the bar.
+    The pieces are named in the legend and every amount is in the table under the chart.
+    """
+    n = len(rows)
+    totals = [sum(float(vals[i] or 0) for _name, vals in series) for i in range(n)]
+    pad_r = 74
+    span = width - label_w - pad_r
+    scale = span / (max(totals) or 1.0)
+    pitch = bar_h + gap
+    out = [f"<svg viewBox='0 0 {width} {pitch * n + 10}' width='100%' xmlns='http://www.w3.org/2000/svg' font-size='12' font-family='inherit'>"]
+    for i, (label, sub) in enumerate(rows):
+        y = 2 + i * pitch
+        words, lines, cur = label.split(), [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > 26:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        lines.append(cur)
+        lines = lines[:2]
+        if sub:
+            lines.append(sub)
+        top = y + bar_h / 2 - 7 * (len(lines) - 1) / 2 + 4
+        for k, line in enumerate(lines):
+            muted = " fill='#69707D' font-size='11'" if sub and k == len(lines) - 1 else " fill='#1A1C21'"
+            out.append(f"<text x='0' y='{top + 14 * k - 1:.1f}'{muted}>{esc(line)}</text>")
+        x = float(label_w)
+        for (name, vals), color in zip(series, colors):
+            v = float(vals[i] or 0)
+            if v <= 0:
+                continue
+            w = v * scale
+            out.append(f"<rect x='{x:.1f}' y='{y}' width='{max(w - 1, 0.5):.1f}' height='{bar_h}' fill='{color}'><title>{esc(name)} {usd(v)}/mo</title></rect>")
+            if w >= min_label_px:
+                out.append(f"<text x='{x + w / 2:.1f}' y='{y + bar_h / 2 + 4:.1f}' text-anchor='middle' fill='{_text_on(color)}' font-weight='600'>{usd(v)}</text>")
+            x += w
+        out.append(f"<text x='{x + 6:.1f}' y='{y + bar_h / 2 + 4:.1f}' font-weight='700' fill='#1A1C21'>{usd(totals[i])}</text>")
+    out.append("</svg>")
+    return "".join(out)
+
+
+def stack_legend(series: list[tuple[str, list[float]]], colors: list[str]) -> str:
+    """One key under a stacked chart: a swatch and a name for each piece that is drawn."""
+    items = [
+        f"<span style='white-space:nowrap;margin-right:12px'><i style='display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;background:{color}'></i>{esc(name)}</span>"
+        for (name, vals), color in zip(series, colors) if any((v or 0) > 0.5 for v in vals)
+    ]
+    return f"<div style='font-size:10px;line-height:1.5;margin:0 0 4px'>{''.join(items)}</div>"
 
 
 def _confidence_cover(integrity: dict) -> str:
@@ -3812,7 +3930,7 @@ _COST_STATUS = {
 }
 
 
-def cost_table_section(acc: dict) -> str:
+def cost_table_section(acc: dict, tail: list[str] | None = None) -> str:
     """Page 3: every ECH deployment with its bill and what replaces it, on the cover's basis."""
     c = acc.get("consolidation") or {}
     t = c.get("cost_by_deployment") or {}
@@ -3836,9 +3954,9 @@ def cost_table_section(acc: dict) -> str:
         "Deployment", "Solution · region", "Status",
         f"ECH $/mo, {peak_label}" if peak else "ECH $/mo",
         "ECH $/mo, 90-day avg", "Serverless project $/mo", "ML carried $/mo", "Serverless 1:1 $/mo",
-        "Floor share incl. ML $/mo", "Reduction $/mo",
+        "Reduction $/mo",
     ]
-    align = ["left", "left", "left"] + ["right"] * 7
+    align = ["left", "left", "left"] + ["right"] * 6
     rows, tones = [], []
     for r in rows_in:
         where = " · ".join(x for x in (str(r.get("solution") or "").title(), r.get("region")) if x)
@@ -3847,7 +3965,7 @@ def cost_table_section(acc: dict) -> str:
             r.get("name"), where, status,
             money(r.get("ech_peak_mo")), money(r.get("ech_avg_mo")), money(r.get("project_mo")),
             money(r.get("ml_mo")) if r.get("project_mo") is not None else "—",
-            money(r.get("serverless_mo")), money(r.get("floor_total_mo")),
+            money(r.get("serverless_mo")),
             signed(r.get("delta_mo")),
         ])
         tones.append(None if r.get("status") == "priced" else "muted")
@@ -3855,7 +3973,7 @@ def cost_table_section(acc: dict) -> str:
     rows.append([
         "Compared (1:1 projects)", "", "", money(totals.get("priced_ech_peak_mo")), money(totals.get("priced_ech_avg_mo")),
         money(totals.get("priced_project_mo")), money(totals.get("priced_ml_mo")), money(totals.get("priced_serverless_mo")),
-        money(totals.get("priced_floor_total_mo")), signed(d_total),
+        signed(d_total),
     ])
     tones.append(None)
     for label, peak_key, avg_key in (
@@ -3864,16 +3982,15 @@ def cost_table_section(acc: dict) -> str:
     ):
         amount = totals.get(peak_key)
         if amount:
-            rows.append([label, "", "", money(amount), "", "", "", "", "", ""])
+            rows.append([label, "", "", money(amount), "", "", "", "", ""])
             tones.append("muted")
-    rows.append(["All ECH deployments", "", "", money(totals.get("all_ech_peak_mo")), money(totals.get("all_ech_avg_mo")), "", "", "", "", ""])
+    rows.append(["All ECH deployments", "", "", money(totals.get("all_ech_peak_mo")), money(totals.get("all_ech_avg_mo")), "", "", "", ""])
     tones.append(None)
     sv = c.get("savings") or {}
     notes = [
         f"ECH $/mo for {peak_label} is each deployment's own K360 billed cost in the month the cover compares, the highest of the last complete months. "
         "The 90-day average is the same deployment over the quote window.",
-        "Serverless project $/mo is the estimator read-back for that deployment's own 1:1 project. ML carried is its ML-node ECU, an EIS estimate that is not an estimator read-back. "
-        "Floor share is its part of the floor project it would be packed into, split by stored GB (Search) or bulk GB/day (Observability and Security), plus the same ML capacity, so the column adds to the floor price on the floor page.",
+        "Serverless project $/mo is the estimator read-back for that deployment's own 1:1 project. ML carried is its ML-node ECU, an EIS estimate that is not an estimator read-back.",
         "Reduction is the deployment's ECH bill in that month minus its serverless 1:1 total. A negative figure means its project costs more than it bills on ECH today. "
         "A project's minimum capacity can make a small deployment cost more as its own project.",
     ]
@@ -3887,6 +4004,11 @@ def cost_table_section(acc: dict) -> str:
             "A deployment's bill or price is missing from the split, so read the cover figures, not this total."
         )
     body = f"<div class='pc'>{table(headers, rows, align, tones)}</div>" + bullets(notes)
+    if tail:
+        # The tables and the captions that go with them sit side by side, so the page stays one page.
+        tables = "".join(t for t in tail if not t.startswith("<div class='cap'"))
+        captions = "".join(t for t in tail if t.startswith("<div class='cap'"))
+        body += "<h3>What the cover's bars are made of</h3>" + (grid(tables, captions, ratio="1.3fr 1fr", gap="16px") if tables and captions else tables + captions)
     return section("Cost per deployment", body, new_page=True)
 
 
@@ -3945,6 +4067,26 @@ def _project_pricing_table(acc: dict) -> str | None:
          "Estimate $/mo", "ML carried $/mo", "Total $/mo", ""],
         rows, ["left", "left", "left", "right", "right", "right", "right", "right", "right", "right", "right", "right", "left"], tones,
     ) + "</div>"
+
+
+def _without_excluded(acc: dict) -> dict:
+    """The account with the deployments this quote excluded taken out of the cloud roster, and their ECU out of the regions."""
+    ex = ((acc.get("meta") or {}).get("excluded_deployments") or {}).get("deployments") or []
+    names = {str(e.get("name")) for e in ex if isinstance(e, dict) and e.get("name")}
+    cl = acc.get("cloud") or {}
+    if not names or not cl.get("by_deployment"):
+        return acc
+    gone = [d for d in cl["by_deployment"] if str(d.get("name")) in names]
+    keep = [d for d in cl["by_deployment"] if str(d.get("name")) not in names]
+    regions = []
+    for r in cl.get("regions") or []:
+        removed = sum(float(d.get("ecu") or 0) for d in gone if d.get("region") == r.get("region"))
+        regions.append({**r, "ecu": round(float(r.get("ecu") or 0) - removed, 2)})
+    total = sum(float(r["ecu"]) for r in regions)
+    if total > 0:
+        for r in regions:
+            r["pct"] = round(100 * float(r["ecu"]) / total, 1)
+    return {**acc, "cloud": {**cl, "by_deployment": keep, "regions": regions}}
 
 
 def sizing_inputs_section(acc: dict) -> str:
@@ -4009,7 +4151,13 @@ def sizing_inputs_section(acc: dict) -> str:
         notes.append("Search disk is the measured local store. Query rates, query complexity and hour shares come from the service proxy request logs, and docs/s and document size from the bundles. The VCU figures are the estimator's result for those inputs.")
     if sz.get("feature_tier"):
         notes.append(f"Feature tier {sz.get('feature_tier')}, support {support}.")
-    if notes:
+    # The topology chart from the account analysis sits beside the notes: region, availability zones, then each deployment.
+    topo = regional_architecture_svg(_without_excluded(acc), width=760)
+    if topo.strip() and notes:
+        body += grid("<h3>Topology</h3>" + topo, "<h3>Notes</h3>" + bullets(notes), ratio="1.1fr 1fr", gap="16px")
+    elif topo.strip():
+        body += "<h3>Topology</h3>" + topo
+    elif notes:
         body += bullets(notes)
     return section("Sizing inputs used in the estimates", body, new_page=True)
 
@@ -4175,8 +4323,9 @@ def scenario_sections(acc: dict, which: str) -> list[str]:
             "If every ECH deployment became one serverless project (1:1)" if ceiling
             else "If the fleet were consolidated to the floor number of projects"
         )
-    out.append(section(title, "<div class='keep'>" + chart + caption(cap) + "</div>" + table_html + bullets(notes), new_page=True))
-    # The map of ECH deployments to serverless projects.
+    cost_html = "<div class='keep'>" + chart + caption(cap) + "</div>" + table_html + bullets(notes)
+    # The map of ECH deployments to serverless projects. It shares the page with the cost above it.
+    map_html = ""
     if ceiling:
         pairs = []
         for r in (c.get("per_cluster_plan") or {}).get("rows") or []:
@@ -4187,8 +4336,8 @@ def scenario_sections(acc: dict, which: str) -> list[str]:
             pairs.append({"name": r.get("name"), "solution": r.get("solution") or "search", "region": r.get("region") or "—", "n": 1,
                           "ech_ecu_mo": e.get("ech_ecu_mo"), "stored_gb": r.get("stored_gb"), "serverless_mo": cell.get("monthly")})
         if pairs:
-            out.append(section("How ECH deployments map to serverless projects, one each", architecture_svg(pairs, [{}], one_to_one=True) + bullets(
-                ["Each ECH deployment with a diagnostic size is one serverless project in its own region. Deployments with no measured bulk are not drawn."]), new_page=True))
+            map_html = "<h3>How ECH deployments map to serverless projects, one each</h3>" + architecture_svg(pairs, [{}], one_to_one=True) + bullets(
+                ["Each ECH deployment with a diagnostic size is one serverless project in its own region. Deployments with no measured bulk are not drawn."])
     elif arch.get("groups") and arch.get("projects"):
         arch_notes = ["Each row is one solution in one region, and the project it moves into. A serverless project stays in that region."]
         if arch.get("per_region"):
@@ -4204,7 +4353,8 @@ def scenario_sections(acc: dict, which: str) -> list[str]:
                     for p in misses
                 ))
         arch_notes.append("Prod and non-prod can also be separate projects. Each extra project needs its own estimate.")
-        out.append(section("How ECH deployments map to serverless projects, at the floor", architecture_svg(arch["groups"], arch["projects"]) + bullets(arch_notes, columns=2), new_page=True))
+        map_html = "<h3>How ECH deployments map to serverless projects, at the floor</h3>" + architecture_svg(arch["groups"], arch["projects"]) + bullets(arch_notes, columns=2)
+    out.append(section(title, cost_html + map_html, new_page=True))
     return out
 
 
@@ -4215,6 +4365,9 @@ def render_consolidation_html(acc: dict) -> str:
     dom = (svl.get("by_solution") or {}).get(dom_key) or {}
     cloud = (acc.get("cloud") or {}).get("summary") or {}
     B: list[str] = []
+    # What backs the cover's bars: the component table and the notes. The cover page has no room for them, so they go on
+    # the cost-per-deployment page.
+    cover_tail: list[str] = []
     diag = _from_diagnostics(acc)
     scope_unavailable = (c.get("ech_scope") or {}).get("status") == "unavailable"
     integrity = c.get("integrity") or {}
@@ -4317,7 +4470,8 @@ def render_consolidation_html(acc: dict) -> str:
     else:
         dep_label = f"{dep_n} ECH deployments"
         ecu_label = f"{n0(ecu_src)} ECU/mo ({ecu_basis})"
-    B.append("<div class='cover'><header class='masthead'><div class='brand'>Elastic<i></i></div>"
+    cover_idx = len(B)  # the warnings page is inserted here, ahead of the cover
+    B.append("<div class='cover page-break'><header class='masthead'><div class='brand'>Elastic<i></i></div>"
              f"<h1>{headline}</h1>"
              f"<div class='sub'>{dep_label} · {ecu_label} · {n0(b0.get('stored_gb'))} GB stored · {esc(cloud.get('provider'))} {esc(cloud.get('region'))} · {esc(m.get('date'))}{source_bit}</div></header>")
     if integrity_failed:
@@ -4491,9 +4645,34 @@ def render_consolidation_html(acc: dict) -> str:
             else float((priced_block.get("unvalidated") or {}).get("avg_mo") or 0)
         ) * usd_per_ecu
         subs_m = ([compare_subs[0] or ""] * len(costs) + [compare_subs[1] or ""]) if compare_subs else None
+        # Stack each bar by what it is made of: the ECH months at the lookback's mix, the serverless bar by the estimators' own lines.
+        sup_tier = str((acc.get("sizing") or {}).get("support_tier") or "Premium").strip().lower()
+        sup_tier = _SUPPORT_ALIAS.get(sup_tier, sup_tier)
+        sup_pct = int(round(_SUPPORT_UPLIFT.get(sup_tier, 0.15) * 100))
+        ech_split = ech_stack_shares(acc, c)
+        svl_split = serverless_stack(c, float(svl_total), f"Support ({sup_tier.title()} {sup_pct}%)")
+        stack_rows: list[tuple[str, list[float]]] = []
+        if ech_split or svl_split:
+            m_series, chart_colors_m = [], []
+            if ech_split:
+                for name, share, color in ech_split:
+                    m_series.append((name, [v * share for _m, v in costs] + [0.0]))
+                    chart_colors_m.append(color)
+            else:
+                m_series.append(("ECH billed cost" if cover_rate is None else "ECH at contract rate", [v for _m, v in costs] + [0.0]))
+                chart_colors_m.append(PALETTE[0])
+            if svl_split:
+                for name, val, color in svl_split:
+                    m_series.append((name, [0.0] * len(costs) + [val]))
+                    chart_colors_m.append(color)
+            else:
+                m_series.append((svl_cat, [0.0] * len(costs) + [float(svl_total)]))
+                chart_colors_m.append(PALETTE[2])
+            stack_rows = list(m_series)
         has_stay = any(v > 0 for v in stay) or stay_after > 0
         has_grey = any(v > 0 for v in grey) or grey_after > 0
-        chart_colors_m = [PALETTE[0], PALETTE[2]]
+        if not stack_rows:
+            chart_colors_m = [PALETTE[0], PALETTE[2]]
         if has_stay:
             m_series.append(("ECH carried over, region not offered on Serverless", stay + [stay_after]))
             chart_colors_m.append("#69707D")
@@ -4507,9 +4686,15 @@ def render_consolidation_html(acc: dict) -> str:
             if has_stay else
             f"Last {len(costs)} months of ECH spend vs. the {est_adj} serverless estimate"
         )
-        B.append(f"<h3>{heading}</h3>" + bar_chart(
-            m_cats, m_series, stacked=True, width=940, height=200, show_values=True, prefix="$", exact_values=True,
-            colors=chart_colors_m, sublabels=subs_m, flat=True) + rate_label)
+        if stack_rows:
+            # One row per bar, stacked by what it is made of. Wide segments carry their dollars, and the table below has them all.
+            row_labels = [(c_, (subs_m[i] if subs_m else "")) for i, c_ in enumerate(m_cats)]
+            row_labels[-1] = ("Serverless estimate", ", ".join(x for x in ((subs_m[-1] if subs_m else ""), ret_label) if x))
+            B.append(f"<h3>{heading}</h3>" + hstack_chart(row_labels, m_series, chart_colors_m) + stack_legend(m_series, chart_colors_m) + rate_label)
+        else:
+            B.append(f"<h3>{heading}</h3>" + bar_chart(
+                m_cats, m_series, stacked=True, width=940, height=200, show_values=True, prefix="$", exact_values=True,
+                colors=chart_colors_m, sublabels=subs_m, flat=True) + rate_label)
         if has_stay or has_grey:
             # The stack amounts go in a small table. Long sublabels under the bars ran into each other.
             head = ["Month", "Compared / serverless"] + (["Stays on ECH"] if has_stay else []) + (["Unvalidated"] if has_grey else []) + ["Total"]
@@ -4521,7 +4706,7 @@ def render_consolidation_html(acc: dict) -> str:
             after_row = ["After consolidation", usd(float(svl_total))] + ([usd(stay_after)] if has_stay else []) + ([usd(grey_after)] if has_grey else [])
             after_row.append(usd(float(svl_total) + (stay_after if has_stay else 0) + (grey_after if has_grey else 0)))
             rows_t.append(after_row)
-            B.append(table(head, rows_t, ["left"] + ["right"] * (len(head) - 1)))
+            cover_tail.append(table(head, rows_t, ["left"] + ["right"] * (len(head) - 1)))
         chart_notes = []
         if has_stay:
             n_stay = len(support.get("stays_on_ech") or [])
@@ -4529,8 +4714,17 @@ def render_consolidation_html(acc: dict) -> str:
         if has_grey:
             n_grey = len((priced_block.get("unvalidated") or {}).get("names") or [])
             chart_notes.append(f"Light grey is ECH on {n_grey} {'deployment' if n_grey == 1 else 'deployments'} with no diagnostic bundle. It is unvalidated: no serverless price was computed for it, so it is not in the comparison.")
+        if stack_rows:
+            chart_notes.append(
+                ("The ECH months are split at the lookback's mix of capacity, fixed overhead, ML and data transfer: K360 gives that mix for the whole account, not month by month, so each month's split is an approximation. " if ech_split else "")
+                + ("The serverless bar is the sum of the estimators' own cost lines for each project. The estimate has no data-out line, so ECH data transfer has no counterpart in it. " if svl_split else "")
+                + "ECH has no support line: the billed cost is the K360 cost field."
+            )
+            comp_head = ["Component"] + [f"ECH {label}" for label, _v in costs] + ["Serverless estimate"]
+            comp_rows = [[name] + [usd(v) if v > 0.5 else "—" for v in vals] for name, vals in stack_rows]
+            cover_tail.append(table(comp_head, comp_rows, ["left"] + ["right"] * (len(comp_head) - 1)))
         if chart_notes:
-            B.append(caption(" ".join(chart_notes) + " Each bar's label is its stack total."))
+            cover_tail.append(caption(" ".join(chart_notes) + " Each bar's label is its stack total."))
         compare_cost = costs[-1][1] if window_unstable else avg_cost
         diff = compare_cost - float(svl_total)  # positive is a saving, as everywhere else on the cover
         rows = [[label, usd(v), "—"] for label, v in costs]
@@ -4553,7 +4747,7 @@ def render_consolidation_html(acc: dict) -> str:
                 " The deployment-scoped comparison is unavailable, so this row is the complete-month average minus the spreadsheet or notebook read-back."
                 if scope_unavailable else ""
             )
-        B.append(caption(
+        cover_tail.append(caption(
             f"ECH months are complete calendar months of billed cost. The serverless figure is the estimator's monthly price with retention written as {est_text}"
             + (
                 f" (the average across {int(c.get('retention_index_count')):,} indexes, rounded up)"
@@ -4570,7 +4764,7 @@ def render_consolidation_html(acc: dict) -> str:
                 f"{row.get('name')} {usd(row.get('avg_mo'))}/mo ({row.get('reason')})"
                 for row in unpriced_rows if isinstance(row, dict)
             )
-            B.append(caption(f"Left out of the priced-only average: {named}."))
+            cover_tail.append(caption(f"Left out of the priced-only average: {named}."))
     elif svl_total is None:
         bill_rows = []
         for row in (c.get("ech_recent_months") or {}).get("months") or []:
@@ -4706,10 +4900,15 @@ def render_consolidation_html(acc: dict) -> str:
     warn_parts.append(_stays_on_ech_cover(c))
     warn_parts.append(_compared_share_cover(c))
     # Page 3: every ECH deployment with its bill and its serverless cost.
-    B.append(cost_table_section(acc))
-    B.append(section("Quote warnings and notes", "".join(warn_parts) + bullets(cover_notes, columns=4), new_page=True))
-    # Every input written to the estimators.
+    # The warnings open the report, ahead of the cover. Every input written to the estimators follows the cover, with the
+    # topology, then the cost of each deployment.
     B.append(sizing_inputs_section(acc))
+    cost_html = cost_table_section(acc, tail=cover_tail)
+    if cost_html:
+        B.append(cost_html)
+    elif cover_tail:
+        B.append(section("Monthly cost breakdown", "".join(cover_tail), new_page=True))
+    B.insert(cover_idx, section("Quote warnings and notes", "".join(warn_parts) + bullets(cover_notes, columns=4)))
     # Pages 4 to 7: the cost at the ceiling (one project per deployment) and at the floor.
     B.extend(scenario_sections(acc, "ceiling"))
     B.extend(scenario_sections(acc, "floor"))

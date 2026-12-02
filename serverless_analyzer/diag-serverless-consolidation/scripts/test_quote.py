@@ -266,10 +266,11 @@ class ConsolidationLayoutTests(unittest.TestCase):
         self.assertNotIn("<h2>6. ", html)
         self.assertNotIn("<h2>9. ", html)
         self.assertNotIn("<div class='page-break'>", html)
-        self.assertIn("class='cover'", html)
-        self.assertLess(html.find("class='cover'"), html.find("<section"))
-        self.assertEqual(html.count("sec newpage"), html.count("<h2>"))
-        self.assertNotIn("<section class='sec'>", html)
+        self.assertIn("class='cover page-break'", html)
+        # The warnings page opens the report, ahead of the cover. Every other section starts its own page.
+        self.assertLess(html.find("<h2>Quote warnings and notes</h2>"), html.find("class='cover page-break'"))
+        self.assertEqual(html.count("<section class='sec'>"), 1)
+        self.assertEqual(html.count("sec newpage"), html.count("<h2>") - 1)
         # architecture map: more than four region pairs use two columns
         from render_pdf import architecture_svg
         groups = [{"solution": "search", "region": f"r{i}", "n": 1, "ech_ecu_mo": 1, "stored_gb": 1} for i in range(5)]
@@ -1182,3 +1183,51 @@ class SupportUpliftCoverTests(unittest.TestCase):
         self.assertNotIn("Premium", chosen)
         default = _support_uplift_cover({"sizing": {"support_tier": "Premium"}}, c)
         self.assertIn("sizing's default (Premium, priced as Enterprise)", default)
+        plan = _support_uplift_cover({"sizing": {"support_tier": "Platinum", "support_tier_source": "K360 plan"}}, c)
+        self.assertIn("account's K360 plan, Platinum", plan)
+
+
+class CoverStackTests(unittest.TestCase):
+    """The cover stacks each bar by what it is made of."""
+
+    def test_ech_shares_split_the_lookback_mix_and_add_to_one(self):
+        from render_pdf import ech_stack_shares
+        acc = {"cloud": {"non_capacity": [{"type": "data-transfer-out", "ecu": 100}, {"type": "snapshot-storage", "ecu": 300}]}}
+        c = {"ech_composition": {"data_tiers_mo": 800, "fixed_overhead_mo": 100, "ml_nodes_mo": 0, "non_capacity_mo": 100}}
+        shares = {n: s for n, s, _c in ech_stack_shares(acc, c)}
+        self.assertAlmostEqual(sum(shares.values()), 1.0, places=6)
+        self.assertAlmostEqual(shares["ECH data transfer"], 0.025)        # 100 of 1,000 x 100/400
+        self.assertAlmostEqual(shares["ECH snapshots, other"], 0.075)
+        self.assertNotIn("ECH ML nodes", shares)                          # none billed, none drawn
+        self.assertIsNone(ech_stack_shares({}, {}))
+
+    def test_serverless_lines_add_to_the_estimate_and_name_the_rest(self):
+        from render_pdf import serverless_stack
+        c = {"one_to_one_estimates": [
+            {"components": {"search_monthly": 80.0, "ingest_monthly": 1.0, "storage_monthly": 9.0, "support_monthly": 10.0}},
+            {"components": {"search_monthly": 40.0, "ingest_monthly": 0.0, "storage_monthly": 5.0, "support_monthly": 5.0}},
+        ], "ml_eis_carryover": {"monthly": 20.0}}
+        lines = {n: v for n, v, _c in serverless_stack(c, 170.0, "Support (Platinum 10%)")}
+        self.assertEqual(lines["Search VCU"], 120.0)
+        self.assertEqual(lines["Support (Platinum 10%)"], 15.0)
+        self.assertEqual(lines["ML / EIS carried over"], 20.0)
+        self.assertNotIn("Other serverless", lines)                        # 120+1+14+15+20 = 170
+        self.assertEqual(serverless_stack(c, 200.0, "S")[-1][:2], ("Other serverless", 30.0))
+        self.assertIsNone(serverless_stack(c, 100.0, "S"))                 # lines add to more than the estimate
+        self.assertIsNone(serverless_stack({"one_to_one_estimates": [{"monthly": 5}]}, 5.0, "S"))
+
+    def test_the_plan_carries_the_sheets_cost_lines_to_the_estimates(self):
+        from cost_table import one_to_one_estimates
+        plan = {"bars": [{"label": "Ceiling", "groups": [{"names": ["a"], "monthly": 10.0, "url": "u", "components": {"search_monthly": 8.0}}]}]}
+        self.assertEqual(one_to_one_estimates(plan)[0]["components"], {"search_monthly": 8.0})
+        plan["bars"][0]["groups"][0].pop("components")
+        self.assertNotIn("components", one_to_one_estimates(plan)[0])
+
+    def test_the_horizontal_stack_labels_wide_segments_and_totals_each_row(self):
+        from render_pdf import hstack_chart
+        svg = hstack_chart([("A", "one"), ("B", "")], [("big", [900.0, 0.0]), ("small", [10.0, 500.0])], ["#0B64DD", "#F04E98"])
+        self.assertIn("$900", svg)          # wide enough for its dollars
+        self.assertNotIn(">$10<", svg)      # too thin to label, still drawn and titled
+        self.assertIn("small $10/mo", svg)
+        self.assertIn("$910", svg)          # row total
+        self.assertIn("$500", svg)

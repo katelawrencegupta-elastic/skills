@@ -35,10 +35,14 @@ from _test_support import (  # noqa: E402
 
 
 def _cover_pages(html: str) -> str:
-    """The cover and the quote warnings. The cover keeps the figures and the chart. The cost-per-deployment page sits between them."""
+    """The warnings page, the cover, and the cost-per-deployment page that carries what backs the cover's bars.
+
+    The warnings open the report and the cover follows in the same stretch of HTML. The cover keeps the figures and the
+    chart. The component table and the notes under it sit on the cost-per-deployment page.
+    """
     parts = html.split("<section class='sec newpage'>")
-    warnings = next((part for part in parts[1:] if part.lstrip().startswith("<h2>Quote warnings and notes")), parts[1] if len(parts) > 1 else "")
-    return "<section class='sec newpage'>".join([parts[0], warnings])
+    wanted = [part for part in parts[1:] if part.lstrip().startswith(("<h2>Cost per deployment", "<h2>Quote warnings and notes"))]
+    return "<section class='sec newpage'>".join([parts[0], *wanted])
 
 
 class EstimatorMonotoneTests(unittest.TestCase):
@@ -951,9 +955,10 @@ class ReviewRegressionTests(unittest.TestCase):
         cons = build_consolidation(acc, None)
         html = render_consolidation_html({**acc, "consolidation": cons})
         titles = re.findall(r"<h2>(.*?)</h2>", html)
-        self.assertEqual(titles[:3], ["Cost per deployment", "Quote warnings and notes", "Sizing inputs used in the estimates"])
+        # The warnings open the report, the cover follows, then the sizing inputs and the cost of each deployment.
+        self.assertEqual(titles[:3], ["Quote warnings and notes", "Sizing inputs used in the estimates", "Cost per deployment"])
         # The cover is the reduction and the confidence score. The ECH, serverless and carried-over boxes are gone.
-        cover = html.split("<section class='sec newpage'>", 1)[0]
+        cover = html.split("<div class='cover page-break'>", 1)[1].split("<section class='sec newpage'>", 1)[0]
         self.assertNotIn("Monthly ECH billed cost", cover)
         self.assertNotIn("Total monthly after consolidation", cover)
         self.assertIn("Confidence", cover)

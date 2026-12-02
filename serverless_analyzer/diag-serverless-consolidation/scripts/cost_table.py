@@ -174,5 +174,6 @@ def one_to_one_estimates(plan: dict | None) -> list[dict]:
             "annual_year1": _round(group.get("annual_year1")),
             "annual_steady_state": _round(group.get("annual_steady_state")),
             "url": group.get("url"),
+            **({"components": dict(group["components"])} if isinstance(group.get("components"), dict) and group["components"] else {}),
         })
     return out

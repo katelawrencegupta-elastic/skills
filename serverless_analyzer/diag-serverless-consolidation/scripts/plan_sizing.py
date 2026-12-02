@@ -306,6 +306,7 @@ def assemble_plan_bars(specs: list[dict], fills: list[dict]) -> dict:
                 "url": fill.get("url"),
                 **({"monthly_unrounded": fill["monthly_unrounded"]} if fill.get("monthly_unrounded") is not None else {}),
                 **{key: fill[key] for key in annual if fill.get(key) is not None},
+                **({"components": fill["components"]} if fill.get("components") else {}),
             })
         # One priced entry per group, in order. Say which solution and region each one is.
         for entry, built in zip(priced, spec.get("groups") or []):
@@ -574,6 +575,23 @@ def _annuals(readback: dict | None) -> dict:
     return out
 
 
+_COMPONENT_KEYS = ("search_monthly", "ingest_monthly", "storage_monthly", "support_monthly")
+
+
+def _components(readback: dict | None) -> dict:
+    """The sheet's own cost lines (Search, ingest, storage, support), so the cover can stack the price.
+
+    Only the Search read-back carries them. A line that is not a number is left out, and the caller
+    never builds a line the sheet did not return.
+    """
+    out = {}
+    for key in _COMPONENT_KEYS:
+        value = sheet_money((readback or {}).get(key))
+        if value is not None:
+            out[key] = round(value, 2)
+    return out
+
+
 def fill_plan_sheet(job: dict, creds) -> dict:
     """Copy one plan workbook and read its quote cell. A 429 or 503 is retried inside the request.
 
@@ -598,7 +616,8 @@ def fill_plan_sheet(job: dict, creds) -> dict:
         price = sheet_money((result.get("readback") or {}).get("monthly_steady_state"))
         if price is None:
             return {"error": f"Search deployment-count plan was not priced: {job['title']} has no G110 read-back."}
-        return {"monthly": round(price, 2), "monthly_unrounded": price, "url": published.get("url"), **_annuals(result.get("readback"))}
+        parts = _components(result.get("readback"))
+        return {"monthly": round(price, 2), "monthly_unrounded": price, "url": published.get("url"), **_annuals(result.get("readback")), **({"components": parts} if parts else {})}
     try:
         copied, _reused, _layout = copy_verified(
             drive, sheets, job["template_id"], job["title"], job["parent_id"], reuse=job["reuse"],
