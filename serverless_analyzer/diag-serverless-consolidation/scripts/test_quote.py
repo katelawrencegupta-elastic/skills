@@ -1080,6 +1080,155 @@ class ComparisonBasisInTheBriefTests(unittest.TestCase):
         self.assertNotIn("latest complete month", row["detail"])
 
 
+class ChangeCategoriesTests(unittest.TestCase):
+    """The cover compares what ECH was made of with what serverless is made of, in categories a reader recognises."""
+
+    ECH = {"ECH capacity": 67089.78, "ECH fixed overhead": 5963.63, "ECH data transfer": 989.21, "ECH snapshots, other": 1156.75}
+    SVL = {"Search VCU": 68722.2, "Ingest": 2044.0, "Storage": 1352.71, "Support (Enterprise 15%)": 10817.84}
+
+    def by_label(self, rows):
+        return {label: value for label, value in rows}
+
+    def test_each_side_maps_into_the_same_five_categories(self):
+        from render_pdf import change_categories
+        got = self.by_label(change_categories(self.ECH, self.SVL))
+        self.assertAlmostEqual(got["Capacity → compute, ingest, storage"], 68722.2 + 2044.0 + 1352.71 - 67089.78, places=2)
+        self.assertAlmostEqual(got["Fixed overhead (none on serverless)"], -5963.63, places=2)
+        self.assertAlmostEqual(got["Data transfer, snapshots (not priced)"], -(989.21 + 1156.75), places=2)
+        self.assertAlmostEqual(got["Support (Enterprise 15%)"], 10817.84, places=2)
+        self.assertNotIn("ML nodes → ML / EIS carry-over", got)             # neither side has any
+
+    def test_the_changes_add_up_to_the_difference_between_the_two_totals(self):
+        from render_pdf import change_categories
+        rows = change_categories(self.ECH, self.SVL)
+        self.assertAlmostEqual(sum(v for _l, v in rows), sum(self.SVL.values()) - sum(self.ECH.values()), places=2)
+
+    def test_the_largest_change_comes_first(self):
+        from render_pdf import change_categories
+        values = [abs(v) for _l, v in change_categories(self.ECH, self.SVL)]
+        self.assertEqual(values, sorted(values, reverse=True))
+
+    def test_ml_nodes_meet_the_ml_carry_over(self):
+        from render_pdf import change_categories
+        got = self.by_label(change_categories({**self.ECH, "ECH ML nodes": 1278.84}, {**self.SVL, "ML / EIS carried over": 2805.81}))
+        self.assertAlmostEqual(got["ML nodes → ML / EIS carry-over"], 2805.81 - 1278.84, places=2)
+
+    def test_a_line_it_does_not_know_is_kept_and_not_lost(self):
+        from render_pdf import change_categories
+        rows = change_categories({"ECH capacity": 100.0, "ECH mystery": 40.0}, {"Search VCU": 90.0, "Mystery line": 10.0})
+        got = self.by_label(rows)
+        self.assertAlmostEqual(got["Other ECH charges"], -40.0, places=2)
+        self.assertAlmostEqual(sum(got.values()), 100.0 - 140.0, places=2)
+
+    def test_the_support_label_is_the_estimates_own(self):
+        from render_pdf import change_categories
+        got = self.by_label(change_categories(self.ECH, {**self.SVL, "Support (Platinum 10%)": 5.0, "Support (Enterprise 15%)": 0.0}))
+        self.assertIn("Support (Platinum 10%)", got)
+
+
+class ChangeFigureTests(unittest.TestCase):
+    MONTHS = [("Sep 2026", 9111.74), ("Oct 2026", 12691.30), ("Nov 2026", 14475.81)]
+    CHANGES = [("Fixed overhead (none on serverless)", -4272.94), ("ML nodes → ML / EIS carry-over", 1526.97),
+               ("Support (Enterprise 15%)", 1109.04), ("Data transfer, snapshots (not priced)", -732.54), ("Capacity → compute, ingest, storage", -365.78)]
+
+    def figure(self, **kw):
+        from render_pdf import change_figure
+        return change_figure(self.MONTHS, 11740.15, self.CHANGES, latest_label="Nov 2026", **kw)
+
+    def test_it_shows_each_month_the_estimate_every_change_and_the_net(self):
+        svg = self.figure()
+        for needle in ("Sep 2026", "Oct 2026", "Nov 2026", "$9,112", "$14,476", "Serverless", "estimate", "$11,740",
+                       "Fixed overhead (none on serverless)", "−$4,273", "+$1,527", "+$1,109", "−$733",
+                       "Net", "−$2,736", "cheaper on serverless", "costs more on serverless"):
+            self.assertIn(needle, svg)
+
+    def test_a_cost_is_red_and_a_saving_is_teal(self):
+        from render_pdf import TONE
+        svg = self.figure()
+        self.assertIn(TONE["danger"], svg)
+        self.assertIn(TONE["success"], svg)
+
+    def test_the_net_is_the_serverless_estimate_minus_the_latest_month(self):
+        self.assertIn("−$2,736", self.figure())
+        from render_pdf import change_figure
+        up = change_figure([("Nov 2026", 75199.37)], 82936.76, [("Support (Enterprise 15%)", 10817.84), ("Fixed overhead (none on serverless)", -5963.63),
+                           ("Capacity → compute, ingest, storage", 5029.13), ("Data transfer, snapshots (not priced)", -2145.96)], latest_label="Nov 2026")
+        self.assertIn("+$7,737", up)
+
+    def test_neutral_wording_names_a_difference_and_not_a_saving(self):
+        svg = self.figure(neutral=True)
+        self.assertIn("Net difference", svg)
+        self.assertNotIn("saving", svg.lower())
+
+    def test_it_stays_short_enough_for_the_cover_to_fit_one_printed_page(self):
+        import re
+        height = int(re.search(r"viewBox='0 0 940 (\d+)'", self.figure()).group(1))
+        self.assertLessEqual(height, 215)          # five categories and the net, with the axis words
+
+    def test_a_column_value_is_not_drawn_where_the_estimate_line_runs(self):
+        # The value sits at the foot of the column. The line is at the estimate's height, near the tops.
+        import re
+        svg = self.figure()
+        base = float(re.search(r"<line x1='0' y1='([\d.]+)' x2='340'", svg).group(1))
+        ys = [float(y) for y in re.findall(r"<text x='[\d.]+' y='([\d.]+)' font-size='12' font-weight='700' text-anchor='middle'", svg)]
+        self.assertTrue(ys)
+        self.assertTrue(all(abs(y - (base - 8)) < 0.5 for y in ys))
+
+    def test_it_is_an_svg_that_never_runs_wider_than_the_page(self):
+        svg = self.figure()
+        self.assertTrue(svg.lstrip().startswith("<svg"))
+        self.assertIn("viewBox", svg)
+        self.assertIn("width='100%'", svg)
+
+
+class CoverUsesTheChangeFigureTests(unittest.TestCase):
+    """The cover shows the figure when the components close on the headline, and the old stacked bars when they do not."""
+
+    HEADING = "what changes on serverless"
+
+    def account(self, *, close=True, case="ref-a"):
+        from fixture_loader import load_case
+        acc, infra = load_case(case)
+        cons = build_consolidation(acc, infra)
+        acc["consolidation"] = cons
+        month = (cons["ech_recent_months_priced"]["months"] or [{}])[-1]
+        ech, svl = float(month["cost"]), float(cons["savings"]["serverless_mo"])
+        cons["ech_composition"] = {"data_tiers_mo": ech * 0.6, "fixed_overhead_mo": ech * 0.3, "ml_nodes_mo": 0.0, "non_capacity_mo": ech * 0.1}
+        cons["one_to_one_estimates"] = [{"components": {"search_monthly": svl * 0.7, "ingest_monthly": svl * 0.1, "storage_monthly": svl * 0.05, "support_monthly": svl * 0.15 if close else svl * 0.9}}]
+        return acc
+
+    def cover(self, acc):
+        html = render_consolidation_html(acc)
+        start = html.index("<div class='cover")
+        return html[start:html.index("<section class='sec newpage'>", start)]
+
+    def test_the_cover_swaps_the_stacked_bars_for_the_change_figure(self):
+        cover = self.cover(self.account())
+        self.assertIn(self.HEADING, cover.lower())
+        self.assertIn("Net", cover)
+        self.assertNotIn("Each bar's label is its stack total", html_of(self.account()))
+
+    def test_a_split_that_does_not_add_up_keeps_the_stacked_bars(self):
+        cover = self.cover(self.account(close=False))
+        self.assertNotIn(self.HEADING, cover.lower())
+
+    def test_without_the_deployment_scoped_comparison_the_stacked_bars_stay(self):
+        # ref-b has no deployment-scoped billing, so the ECH month is not the headline's and the changes cannot close on it.
+        cover = self.cover(self.account(case="ref-b"))
+        self.assertNotIn(self.HEADING, cover.lower())
+
+    def test_the_net_on_the_cover_is_the_headline(self):
+        acc = self.account()
+        sv = acc["consolidation"]["savings"]
+        cover = self.cover(acc)
+        net = round(float(sv["serverless_mo"]) - float(sv["ech_list_mo"]))
+        self.assertIn(f"{'+' if net > 0 else '−'}${abs(net):,.0f}", cover)
+
+
+def html_of(acc) -> str:
+    return render_consolidation_html(acc)
+
+
 class RetiredDecommissionedTests(unittest.TestCase):
     ECU = {
         "monthly": {"months": ["2026-09", "2026-10", "2026-11", "2026-12"], "partial_months": ["2026-12"]},
