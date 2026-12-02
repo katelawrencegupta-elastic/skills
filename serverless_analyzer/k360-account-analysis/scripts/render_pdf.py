@@ -1770,7 +1770,7 @@ def consolidation_inputs_html(acc: dict) -> str:
             f"Partial months left out of that average: {', '.join(partial) if partial else 'none'}."
             )
     else:
-        ecu_math = f"Complete-month average is {n0(sv.get('ech_list_mo'))} ECU/mo. Partial months left out: {', '.join(partial) if partial else 'none'}."
+        ecu_math = f"Headline ECH is {n0(sv.get('ech_list_mo'))} ECU/mo ({_headline_basis_text(sv)}). Partial months left out: {', '.join(partial) if partial else 'none'}."
     if sv.get("ech_contract_mo") is None:
         ecu_math += " ECH dollars are the K360 billing cost field as billed: 1 ECU is $1, and no ARR ÷ commit rate is applied."
     rows = [
@@ -1796,7 +1796,7 @@ def consolidation_inputs_html(acc: dict) -> str:
         if sv.get("ech_list_mo") is None:
             lines = [f"The deployment-scoped ECH comparison is unavailable because daily Cloud Tracker deployment billing could not be verified. The serverless estimate is {usd(sv.get('serverless_mo'))}/mo; savings are not calculated."]
         else:
-            lines = [f"ECH billed cost in K360 is {usd(sv.get('ech_list_mo'))}/mo. The serverless estimate is {usd(sv.get('serverless_mo'))}/mo. The estimated {_delta_word(sv.get('list_mo'))} is {_delta_usd(sv.get('list_mo'))}/mo ({_delta_pct(sv.get('list_pct'))}), or {_delta_usd(sv.get('list_yr'))}/yr."]
+            lines = [f"ECH billed cost in K360 is {usd(sv.get('ech_list_mo'))}/mo ({_headline_basis_text(sv)}). The serverless estimate is {usd(sv.get('serverless_mo'))}/mo. The estimated {_delta_word(sv.get('list_mo'))} is {_delta_usd(sv.get('list_mo'))}/mo ({_delta_pct(sv.get('list_pct'))}), or {_delta_usd(sv.get('list_yr'))}/yr."]
     body = table(["Input", "Value used", "Where it came from", "How it enters the math"], rows, ["left", "left", "left", "left"])
     body += bullets([
         "Every serverless dollar is an estimate from the serverless estimators. It is not a quote or a bill.",
@@ -3636,9 +3636,10 @@ def deployment_plan_body(c: dict, sv: dict, *, alongside: str = "", width: int =
         if isinstance(u, dict) and u.get("reason") == "no diagnostic bundle"
     ), 2) if scope_row.get("status") == "complete" else 0.0
     if sv.get("ech_contract_mo") is not None:
+        # Not named with a month: the contract figure is not restated against the headline month.
         ech = (float(sv["ech_contract_mo"]), "ECH at contract rate")
     elif sv.get("ech_list_mo") is not None:
-        ech = (float(sv["ech_list_mo"]), "ECH billed cost")
+        ech = (float(sv["ech_list_mo"]), "ECH billed cost" + (f", {_headline_month(sv)}" if _headline_month(sv) else ""))
     else:
         ech = None
     plan_ret = _plan_retention_line(c)
@@ -3921,6 +3922,26 @@ def _month_label(ym: str) -> str:
         return str(ym)
 
 
+def _headline_month(sv: dict) -> str:
+    """The single month `savings.ech_list_mo` is, or '' when it is still a window average.
+
+    Every label that prints that figure goes through here, so a page can never call one month an average.
+    """
+    peak = sv.get("ech_peak") if isinstance(sv.get("ech_peak"), dict) else None
+    return _month_label(peak["month"]) if peak and peak.get("month") else ""
+
+
+def _headline_basis_text(sv: dict) -> str:
+    """How the headline ECH figure was taken, for prose that names the number."""
+    month = _headline_month(sv)
+    if not month:
+        return "complete-month average"
+    peak = sv.get("ech_peak") or {}
+    if peak.get("at_peak", True):
+        return f"{month}, the highest of the last {len(peak.get('months') or [])} complete months"
+    return f"{month}, the latest complete month"
+
+
 _COST_STATUS = {
     "priced": "1:1 project",
     "stays_on_ech": "Stays on ECH",
@@ -3975,7 +3996,18 @@ def cost_table_section(acc: dict, tail: list[str] | None = None) -> str:
         money(totals.get("priced_project_mo")), money(totals.get("priced_ml_mo")), money(totals.get("priced_serverless_mo")),
         signed(d_total),
     ])
-    tones.append(None)
+    # The compared row is the one that has to tie to the cover. When it does not, it is the row to doubt.
+    tones.append(None if t.get("reconciles") else "danger")
+    # ML capacity carried over from deployments that are not in the compared set. It is in the cover's
+    # serverless total but has no ECH bill beside it here, so it is its own row rather than a silent gap
+    # between the rows and the cover.
+    unallocated_ml = round(float(t.get("ml_unallocated_mo") or 0), 2)
+    if unallocated_ml:
+        rows.append([
+            "ML capacity, deployments not compared", "", "", "", "", "",
+            money(unallocated_ml), money(unallocated_ml), "",
+        ])
+        tones.append("warning")
     for label, peak_key, avg_key in (
         ("Stays on ECH, region not offered", "stays_ech_peak_mo", None),
         ("Not compared (decommissioned, no price)", "not_compared_ech_peak_mo", None),
@@ -3988,22 +4020,41 @@ def cost_table_section(acc: dict, tail: list[str] | None = None) -> str:
     tones.append(None)
     sv = c.get("savings") or {}
     notes = [
-        f"ECH $/mo for {peak_label} is each deployment's own K360 billed cost in the month the cover compares, the highest of the last complete months. "
-        "The 90-day average is the same deployment over the quote window.",
+        f"ECH $/mo for {peak_label} is each deployment's own K360 billed cost in the month the cover compares, "
+        + ("the highest of the last complete months. " if ((sv.get("ech_peak") or {}).get("at_peak", True))
+           else "the latest complete month: an earlier month billed more, but that spend has since left the account. ")
+        + "The 90-day average is the same deployment over the quote window.",
         "Serverless project $/mo is the estimator read-back for that deployment's own 1:1 project. ML carried is its ML-node ECU, an EIS estimate that is not an estimator read-back.",
         "Reduction is the deployment's ECH bill in that month minus its serverless 1:1 total. A negative figure means its project costs more than it bills on ECH today. "
         "A project's minimum capacity can make a small deployment cost more as its own project.",
     ]
+    if unallocated_ml:
+        notes.append(
+            f"ML capacity for deployments not compared is {usd(unallocated_ml)}/mo. Those deployments are decommissioned, "
+            "or had no serverless price, so no ECH bill of theirs is in the compared column, but their ML-node capacity is "
+            "carried over and is in the cover's serverless total. The compared serverless total plus that figure is the cover's."
+        )
+    warn = ""
     if t.get("reconciles"):
         notes.append(
             f"The compared rows add to the cover: ECH {usd(sv.get('ech_list_mo'))}/mo against serverless {usd(sv.get('serverless_mo'))}/mo with the ML capacity."
         )
     else:
+        # A table that does not tie to the cover looks exactly like one that does, so it is said in a
+        # callout above the figures as well as in the notes below them.
+        warn = callout(
+            "These rows do not add up to the cover",
+            f"The compared row totals {money(totals.get('priced_ech_peak_mo'))}/mo of ECH against "
+            f"{money(totals.get('priced_serverless_mo'))}/mo of serverless, and the cover compares "
+            f"{usd(sv.get('ech_list_mo'))}/mo against {usd(sv.get('serverless_mo'))}/mo. A deployment's bill or price is "
+            "missing from the split. The cover figures are the quote; this table is the breakdown and it is incomplete.",
+            "danger",
+        )
         notes.append(
             f"These rows do not add to the cover (ECH {usd(sv.get('ech_list_mo'))}/mo, serverless {usd(sv.get('serverless_mo'))}/mo). "
             "A deployment's bill or price is missing from the split, so read the cover figures, not this total."
         )
-    body = f"<div class='pc'>{table(headers, rows, align, tones)}</div>" + bullets(notes)
+    body = warn + f"<div class='pc'>{table(headers, rows, align, tones)}</div>" + bullets(notes)
     if tail:
         # The tables and the captions that go with them sit side by side, so the page stays one page.
         tables = "".join(t for t in tail if not t.startswith("<div class='cap'"))
@@ -4170,9 +4221,11 @@ def _scenario_ech(c: dict, sv: dict) -> tuple[tuple[float, str] | None, float]:
         if isinstance(u, dict) and u.get("reason") == "no diagnostic bundle"
     ), 2) if scope_row.get("status") == "complete" else 0.0
     if sv.get("ech_contract_mo") is not None:
+        # Not named with a month: the contract figure is not restated against the headline month.
         return (float(sv["ech_contract_mo"]), "ECH at contract rate"), grey
     if sv.get("ech_list_mo") is not None:
-        return (float(sv["ech_list_mo"]), "ECH billed cost"), grey
+        month = _headline_month(sv)
+        return (float(sv["ech_list_mo"]), "ECH billed cost" + (f", {month}" if month else "")), grey
     return None, 0.0
 
 
@@ -4506,7 +4559,20 @@ def render_consolidation_html(acc: dict) -> str:
     ]
     if not any(compare_subs):
         compare_subs = None
-    if quote_days:
+    peak_block = sv.get("ech_peak") if isinstance(sv.get("ech_peak"), dict) else None
+    peak_label = _month_label(peak_block.get("month")) if peak_block and peak_block.get("month") else ""
+    if peak_label:
+        # The headline ECH is one month, not the quote window. The chart legend, the chart title and every
+        # stat label read from these, so the month is resolved before any of them is built: a legend reading
+        # "last 90 billed days" beside a bar plotting a single month had the cover contradicting itself.
+        window = (
+            f"peak of the last {len(peak_block.get('months') or [])} complete months, {peak_label}"
+            if peak_block.get("at_peak", True) else f"latest complete month, {peak_label}"
+        )
+        chart_title = f"ECH in {peak_label} vs. the serverless estimate"
+        ech_cat = f"ECH at contract rate, {peak_label}" if sv.get("cost_mo") is not None else f"ECH, {peak_label}"
+        svl_cat = "Serverless estimate"
+    elif quote_days:
         window = f"last {int(quote_days)} billed days"
         chart_title = f"Last {int(quote_days)} days of billed usage"
         ech_cat = f"ECH, {window}"
@@ -4516,9 +4582,6 @@ def render_consolidation_html(acc: dict) -> str:
         chart_title = "ECH cost today vs. the serverless estimate"
         ech_cat = "ECH at contract rate" if sv.get("cost_mo") is not None else "ECH billed cost"
         svl_cat = "Serverless estimate"
-    peak_block = sv.get("ech_peak") if isinstance(sv.get("ech_peak"), dict) else None
-    if peak_block:
-        window = f"peak of the last {len(peak_block.get('months') or [])} complete months, {_month_label(peak_block.get('month'))}"
     cover_rate = _contract_usd_per_ecu(cr) if sv.get("cost_mo") is not None else None
     if sv.get("cost_mo") is not None:
         list_mo = float(sv.get("serverless_mo") or 0)
@@ -4839,8 +4902,11 @@ def render_consolidation_html(acc: dict) -> str:
         ]
     elif peak_block:
         cover_notes = [
-            f"Billed: the K360 billing cost field for the highest of the last {len(peak_block.get('months') or [])} complete months, "
-            f"{_month_label(peak_block.get('month'))}, not their average (the {int(quote_days or 90)}-day average is {usd(peak_block.get('window_avg_mo'))}/mo). "
+            "Billed: the K360 billing cost field for "
+            + (f"the highest of the last {len(peak_block.get('months') or [])} complete months, "
+               if peak_block.get("at_peak", True)
+               else f"the latest of the last {len(peak_block.get('months') or [])} complete months, ")
+            + f"{_month_label(peak_block.get('month'))}, not their average (the {int(quote_days or 90)}-day average is {usd(peak_block.get('window_avg_mo'))}/mo). "
             f"No contract rate is applied to it. Estimate: the serverless estimators at list. The {_delta_word(sv.get('list_mo'))} is ECH billed cost minus that estimate.",
             ("The serverless estimate is " + " plus ".join(quote_bits) + ".") if quote_bits else solo_line,
         ]
@@ -5066,7 +5132,7 @@ def render_consolidation_html(acc: dict) -> str:
         build_notes = [note for note in build_notes if note]
     else:
         build_notes = [
-            f"Full lookback: Cloud-* tier ECU ÷ ({b0.get('lookback_days')} / 30.416). It includes partial months, so it will not equal the {n0(sv.get('ech_list_mo'))} complete-month average in the headline.",
+            f"Full lookback: Cloud-* tier ECU ÷ ({b0.get('lookback_days')} / 30.416). It includes partial months, so it will not equal the {n0(sv.get('ech_list_mo'))} in the headline ({_headline_basis_text(sv)}).",
             "Serverless: dollars per month from the serverless build-up.",
             "The ECH bars are the K360 billed cost in ECU, and 1 ECU is $1.",
         ]

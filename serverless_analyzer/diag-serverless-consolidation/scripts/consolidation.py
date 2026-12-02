@@ -816,16 +816,27 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         savings, region_support, basis, ml_eis_mo, floor_lines,
         floor_projects=plan_bars[-1].get("projects") if plan_bars else None,
     )
-    # The headline ECH is the highest of the last complete months, not their average.
+    # The headline ECH is the latest complete month, not the average of the window.
     if scope and scope.get("status") == "complete" and scope.get("scope") == "priced":
         peak = apply_peak_month(savings, region_support, pricing_model, priced_months)
         if peak:
-            priced_months["headline_basis"] = "peak_complete_month"
-            notes.append(
-                f"ECH in the comparison is the highest of the last {len(peak['months'])} complete months, {peak['month']} "
-                f"${peak['cost']:,.0f}/mo, not their average (${float(peak['window_avg_mo']):,.0f}/mo over the quote window). "
-                "The serverless estimate is sized on the current measured workload, and the bill grew over the window."
-            )
+            priced_months["headline_basis"] = peak["basis"]
+            if peak["at_peak"]:
+                notes.append(
+                    f"ECH in the comparison is the highest of the last {len(peak['months'])} complete months, {peak['month']} "
+                    f"${peak['cost']:,.0f}/mo, not their average (${float(peak['window_avg_mo']):,.0f}/mo over the quote window). "
+                    "The serverless estimate is sized on the current measured workload, and the bill grew over the window."
+                )
+            else:
+                # An earlier month billed more. That spend has already left the account, so comparing against
+                # it would overstate the reduction. The month is still named, so the drop is on the page.
+                notes.append(
+                    f"ECH in the comparison is the latest complete month, {peak['month']} ${peak['cost']:,.0f}/mo, not the "
+                    f"average of the last {len(peak['months'])} (${float(peak['window_avg_mo']):,.0f}/mo over the quote window). "
+                    f"{peak['highest_month']} billed more (${peak['highest_mo']:,.0f}/mo), but the bill has come down since: "
+                    "the serverless estimate is sized on the current measured workload, so the comparison is what the "
+                    "account pays now, not what it has stopped paying."
+                )
     if pricing_model["model"] == "1to1":
         floor_opt = pricing_model["floor"]
         notes.append(

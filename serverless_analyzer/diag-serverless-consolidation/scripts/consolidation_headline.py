@@ -275,30 +275,48 @@ def apply_one_to_one(savings: dict, region_support: dict, basis: dict, ml_eis_mo
 
 
 def apply_peak_month(savings: dict, region_support: dict, pricing_model: dict, priced_months: dict | None) -> dict | None:
-    """Compare serverless with the highest of the last complete months, not their average.
+    """Compare serverless with the latest complete month, not the average of the window.
 
-    The peak is the month where the compared ECH bill plus the ECH that stays (a region Serverless is not
-    offered in) is highest. A bill that grew over the window makes the average sit far below what the account
-    pays now, and the serverless estimate is sized on the current measured workload. `savings`, the floor
-    option and `with_stays` are all restated against that month, so the cover, the 1:1 page and the floor
-    page show the same gap. The 90-day average stays beside it as `ech_window_mo`.
+    The comparison has to be what the account pays now, because the serverless estimate is sized on the
+    current measured workload. A bill that grew over the window makes the average sit far below that, so
+    the average is not the comparison; the latest complete month is.
 
-    Returns the peak block, or None when there is nothing to restate (no priced months, no serverless price,
+    When that month is also the highest of the window the comparison is a peak, and `basis` says so. When
+    an earlier month billed more -- the bill fell back, or one month carried a backfill or a migration --
+    that earlier figure is spend the account has already stopped paying. Comparing serverless against it
+    would overstate the reduction by however far the bill has since dropped, so it is never the headline.
+    `highest_month` keeps it on the record either way.
+
+    `savings`, the floor option and `with_stays` are all restated against the chosen month, so the cover,
+    the 1:1 page and the floor page show the same gap. The window average stays beside it as `ech_window_mo`.
+
+    Returns the block, or None when there is nothing to restate (no priced months, no serverless price,
     or no ECH comparison): `savings` is then left exactly as it was.
     """
     months = [row for row in ((priced_months or {}).get("months") or []) if isinstance(row, dict) and isinstance(row.get("cost"), (int, float))]
     one = savings.get("serverless_mo")
     if not months or one is None or savings.get("ech_list_mo") is None:
         return None
-    peak = max(months, key=lambda row: float(row["cost"]) + float(row.get("stays_on_ech") or 0))
-    ech = round(float(peak["cost"]), 2)
-    stays = round(float(peak.get("stays_on_ech") or 0), 2)
+
+    def billed(row: dict) -> float:
+        """The month's whole ECH bill: what the quote compares plus what stays on ECH."""
+        return float(row["cost"]) + float(row.get("stays_on_ech") or 0)
+
+    latest = months[-1]
+    highest = max(months, key=billed)
+    at_peak = billed(latest) >= billed(highest)
+    ech = round(float(latest["cost"]), 2)
+    stays = round(float(latest.get("stays_on_ech") or 0), 2)
     if ech <= 0:
         return None
     block = {
-        "month": peak.get("month"),
+        "month": latest.get("month"),
         "cost": ech,
         "stays_on_ech": stays,
+        "basis": "peak_complete_month" if at_peak else "latest_complete_month",
+        "at_peak": at_peak,
+        "highest_month": highest.get("month"),
+        "highest_mo": round(float(highest["cost"]), 2),
         "months": [{"month": r.get("month"), "cost": r.get("cost"), "stays_on_ech": r.get("stays_on_ech") or 0} for r in months],
         "window_avg_mo": savings.get("ech_list_mo"),
     }

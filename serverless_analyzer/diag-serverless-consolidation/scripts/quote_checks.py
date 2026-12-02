@@ -789,10 +789,14 @@ def _plan_consistency_row(block: dict | None) -> dict:
 
 
 def _billing_window_row(window: dict | None) -> dict:
-    """Fail when an earlier priced month is under half the latest month.
+    """Fail when an earlier priced month is under half the latest month, or over double it.
 
-    The comparison is then the latest month, unless the headline already takes the highest month
-    (`headline_basis` `peak_complete_month`), which an unstable window cannot mislead. Fewer than two months is n/a.
+    Either way the window does not represent what the account pays now. The comparison is then the latest
+    month, which is the honest figure but a narrower one than the window suggests, so the check still says
+    the bill moved. The one exception is a bill that grew into its latest month (`headline_basis`
+    `peak_complete_month`): the headline is already that month's peak, so the ramp cannot mislead it.
+    A bill that fell back has no such exception, because the drop is exactly what would be overstated.
+    Fewer than two months is n/a.
     """
     window = window or {}
     months = list(window.get("months") or [])

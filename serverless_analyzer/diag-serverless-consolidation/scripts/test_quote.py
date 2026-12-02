@@ -901,10 +901,6 @@ class ReconciliationWindowTests(unittest.TestCase):
         self.assertFalse(self._run(acc)["complete"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PeakMonthHeadlineTests(unittest.TestCase):
     MONTHS = {"months": [
         {"month": "2026-09", "cost": 685.03, "stays_on_ech": 2425.09},
@@ -1077,6 +1073,55 @@ class CostByDeploymentTests(unittest.TestCase):
         self.assertIn("do not add to the cover", cost_table_section({"consolidation": {"cost_by_deployment": bad, "savings": {}}}))
         self.assertEqual(cost_table_section({"consolidation": {}}), "")
 
+    def test_a_table_that_does_not_add_to_the_cover_says_so_above_the_figures(self):
+        from render_pdf import cost_table_section
+        t = self.build()
+        sv = {"ech_list_mo": 500.0, "serverless_mo": 900.0}
+        good = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": sv}})
+        bad = cost_table_section({"consolidation": {"cost_by_deployment": {**t, "reconciles": False}, "savings": sv}})
+        # A breakdown that does not tie to the cover must not look like one that does.
+        self.assertNotIn("class='callout'", good)
+        self.assertIn("class='callout'", bad)
+        self.assertIn("These rows do not add up to the cover", bad)
+        # and the compared row itself is marked, not just the prose around it
+        self.assertNotIn("background:#FDECEC", good)
+        self.assertIn("background:#FDECEC", bad)
+
+    def test_ml_capacity_on_deployments_not_compared_is_its_own_row(self):
+        from cost_table import cost_by_deployment
+        from render_pdf import cost_table_section
+        # $30/mo of ML rides on a decommissioned deployment. It is in the cover's serverless total, but no
+        # ECH bill of that deployment is in the compared column, so it cannot be folded into a priced row.
+        t = cost_by_deployment(
+            self.acc(),
+            savings={"serverless_mo": 930.0, "ech_list_mo": 500.0, "ech_peak": {"month": "2026-11"}},
+            scope={
+                "status": "complete",
+                "by_deployment_mo": {"a": 233.0, "b": 33.0, "gone": 17.0, "stay": 20.0},
+                "unpriced": [
+                    {"name": "gone", "reason": "decommissioned, not in the admin console", "retired_before": "2026-11"},
+                    {"name": "stay", "reason": "region not offered on Serverless (asia-east1), stays on ECH", "stays_on_ech": True},
+                ],
+            },
+            per_cluster_plan={"rows": [
+                {"name": "a", "steps": [{"monthly": 600.0}, {"monthly": 400.0}]},
+                {"name": "b", "steps": [{"monthly": 250.0}, {"monthly": 250.0}]},
+            ]},
+            ml_read={"by_deployment_mo": {"a": 50.0, "gone": 30.0}},
+        )
+        self.assertEqual(t["ml_unallocated_mo"], 30.0)
+        self.assertTrue(t["reconciles"])  # 900 compared plus the 30 that is not
+        html = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": {"ech_list_mo": 500.0, "serverless_mo": 930.0}}})
+        self.assertIn("ML capacity, deployments not compared", html)
+        self.assertIn("carried over and is in the cover", html)
+
+    def test_no_unallocated_ml_row_when_every_deployment_with_ml_is_compared(self):
+        from render_pdf import cost_table_section
+        t = self.build()
+        self.assertEqual(t["ml_unallocated_mo"], 0.0)
+        html = cost_table_section({"consolidation": {"cost_by_deployment": t, "savings": {"ech_list_mo": 500.0, "serverless_mo": 900.0}}})
+        self.assertNotIn("ML capacity, deployments not compared", html)
+
 
 class OneToOneEstimatesTests(unittest.TestCase):
     def test_each_priced_project_sheet_is_listed_and_unpriced_ones_are_left_out(self):
@@ -1231,3 +1276,103 @@ class CoverStackTests(unittest.TestCase):
         self.assertIn("small $10/mo", svg)
         self.assertIn("$910", svg)          # row total
         self.assertIn("$500", svg)
+
+
+class HeadlineMonthDirectionTests(unittest.TestCase):
+    """The headline compares what the account pays now, whichever way the bill moved.
+
+    Taking the highest month is only honest when the bill is still there in the latest complete month.
+    A bill that fell back, or one month that carried a backfill, would otherwise be compared against
+    spend the account has already stopped paying, and the reduction would be overstated by the drop.
+    """
+
+    @staticmethod
+    def months(*costs):
+        return {"months": [{"month": f"2026-{9 + i:02d}", "cost": float(c), "stays_on_ech": 0} for i, c in enumerate(costs)]}
+
+    @staticmethod
+    def savings():
+        return {"serverless_mo": 40000.0, "ech_list_mo": 80000.0}
+
+    def test_a_bill_that_grew_is_compared_against_its_peak(self):
+        from consolidation_headline import apply_peak_month
+        savings = self.savings()
+        block = apply_peak_month(savings, {}, {}, self.months(60000, 80000, 100000))
+        self.assertEqual((block["month"], block["cost"]), ("2026-11", 100000.0))
+        self.assertTrue(block["at_peak"])
+        self.assertEqual(block["basis"], "peak_complete_month")
+        self.assertEqual(savings["list_mo"], 60000.0)
+
+    def test_a_bill_that_fell_back_is_compared_against_the_latest_month(self):
+        from consolidation_headline import apply_peak_month
+        savings = self.savings()
+        block = apply_peak_month(savings, {}, {}, self.months(100000, 80000, 60000))
+        self.assertEqual((block["month"], block["cost"]), ("2026-11", 60000.0))
+        self.assertFalse(block["at_peak"])
+        self.assertEqual(block["basis"], "latest_complete_month")
+        # Not 60000 against the 100000 the account has stopped paying.
+        self.assertEqual(savings["list_mo"], 20000.0)
+        self.assertEqual((block["highest_month"], block["highest_mo"]), ("2026-09", 100000.0))
+
+    def test_a_one_off_spike_does_not_become_the_comparison(self):
+        from consolidation_headline import apply_peak_month
+        savings = self.savings()
+        block = apply_peak_month(savings, {}, {}, self.months(200000, 62000, 60000))
+        self.assertEqual(block["cost"], 60000.0)
+        self.assertEqual(savings["list_mo"], 20000.0)  # not the $160,000 the spike would have claimed
+        self.assertEqual(savings["list_pct"], 33.3)
+
+    def test_the_month_that_stays_on_ech_counts_toward_which_month_is_the_peak(self):
+        from consolidation_headline import apply_peak_month
+        savings = self.savings()
+        months = {"months": [
+            {"month": "2026-10", "cost": 70000.0, "stays_on_ech": 0.0},
+            {"month": "2026-11", "cost": 60000.0, "stays_on_ech": 50000.0},
+        ]}
+        block = apply_peak_month(savings, {}, {}, months)
+        # November bills the most in total, so the latest month is the peak even though `cost` alone is lower.
+        self.assertTrue(block["at_peak"])
+        self.assertEqual(block["cost"], 60000.0)
+
+
+class BillingWindowSymmetryTests(unittest.TestCase):
+    """An average misleads whether the bill ramped up or fell back, so the bound is the same either way."""
+
+    @staticmethod
+    def stable_for(costs):
+        from consolidation_regional import recent_ech_months_priced
+        acc = {
+            "ecu": {
+                "monthly": {"months": [f"2026-{9 + i:02d}" for i in range(len(costs))], "partial_months": []},
+                "monthly_by_deployment": {"a": list(costs)},
+            },
+            "solutions": {"by_deployment": [{"name": "a", "solution": "observability", "platform": "ech"}]},
+        }
+        window = recent_ech_months_priced(acc, {"observability": {"pricing": "quotable"}})
+        # The fixture has to actually price the deployment, or `stable` is None and every assertion below
+        # passes on nothing.
+        assert len(window["months"]) == len(costs), window
+        assert window["stable"] is not None, window
+        return window
+
+    def test_a_month_far_above_the_latest_is_unstable(self):
+        # 200k then 60k: the bill fell back by more than half, so the window does not represent today.
+        self.assertFalse(self.stable_for([200000.0, 62000.0, 60000.0])["stable"])
+
+    def test_a_month_far_below_the_latest_is_still_unstable(self):
+        self.assertFalse(self.stable_for([20000.0, 80000.0, 100000.0])["stable"])
+
+    def test_a_bill_that_moved_within_the_bound_either_way_is_stable(self):
+        self.assertTrue(self.stable_for([100000.0, 80000.0, 60000.0])["stable"])
+        self.assertTrue(self.stable_for([60000.0, 80000.0, 100000.0])["stable"])
+
+    def test_a_bill_that_fell_back_does_not_get_the_peak_exception(self):
+        from quote_checks import _billing_window_row
+        months = [{"month": "2026-09", "cost": 200000.0}, {"month": "2026-10", "cost": 62000.0}, {"month": "2026-11", "cost": 60000.0}]
+        # The headline is the latest month, so the growth exception must not fire and the check still reports.
+        row = _billing_window_row({"months": months, "stable": False, "headline_basis": "latest_complete_month"})
+        self.assertFalse(row["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
