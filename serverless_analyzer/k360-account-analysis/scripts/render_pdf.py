@@ -2242,14 +2242,16 @@ def support_uplift_drivers(rows: list[dict], tier: str | None, ech_plan: str | N
 
 
 def _excluded_charges_cover(c: dict) -> str:
-    """Cover callout beside the headline: what the ECH bill carries and the serverless estimate does not price."""
+    """One line on the cover, beside the headline: what the ECH bill carries and the serverless estimate does not price.
+
+    It is a line and not a callout box because the cover has to fit one printed page.
+    """
     names = [str(n) for n in ((c or {}).get("excluded_from_estimate") or []) if n]
     if not names:
         return ""
-    return callout(
-        "Not in the serverless estimate",
-        f"{esc(', '.join(names))}. The ECH figure is the K360 cost field and carries data transfer, so the comparison leans slightly toward serverless.",
-        "info",
+    return (
+        f"<div class='cap'><b>Not in the serverless estimate:</b> {esc(', '.join(names))}. "
+        "The ECH figure is the K360 cost field and carries data transfer, so the comparison leans slightly toward serverless.</div>"
     )
 
 
