@@ -91,6 +91,52 @@ class SearchRegionsQuotedWeightTests(unittest.TestCase):
         self.assertTrue(row["warning"])
 
 
+class FailedIntegrityIsDraftTests(unittest.TestCase):
+    """A quote that fails its own checks is not verified. It carries the DRAFT stamp the way a dirty tree does."""
+
+    def account(self, passed=True, dirty=False, draft=False):
+        acc = scope_account(ech_scope="priced", keep_serverless_spend=False)
+        acc["consolidation"] = build_consolidation(acc, None)
+        acc["consolidation"]["integrity"]["passed"] = passed
+        meta = acc.setdefault("meta", {})
+        meta["draft"] = draft
+        meta["method"] = {"commit": "abc1234", "uncommitted_changes": dirty}
+        return acc
+
+    def brief(self, acc):
+        from run_consolidation import consolidation_brief
+        return consolidation_brief(acc)
+
+    def test_a_failed_integrity_check_makes_the_brief_a_draft_and_says_why(self):
+        brief = self.brief(self.account(passed=False))
+        self.assertTrue(brief["draft"])
+        self.assertEqual(brief["draft_reasons"], ["integrity failed"])
+
+    def test_a_passing_quote_on_a_clean_tree_is_not_a_draft(self):
+        brief = self.brief(self.account(passed=True))
+        self.assertFalse(brief["draft"])
+        self.assertEqual(brief["draft_reasons"], [])
+
+    def test_every_reason_a_quote_is_a_draft_is_named(self):
+        brief = self.brief(self.account(passed=False, dirty=True, draft=True))
+        self.assertEqual(brief["draft_reasons"], ["uncommitted changes", "partial run", "integrity failed"])
+        self.assertTrue(self.brief(self.account(passed=True, draft=True))["draft"])         # the partial-run path is unchanged
+        only_dirty = self.brief(self.account(passed=True, dirty=True))
+        self.assertEqual(only_dirty["draft_reasons"], ["uncommitted changes"])
+
+    def test_the_report_is_stamped_draft_when_integrity_failed_and_only_then(self):
+        import re
+        stamped = lambda acc: bool(re.search(r"<body class='[^']*\bdraft\b", render_consolidation_html(acc)))
+        self.assertTrue(stamped(self.account(passed=False)))
+        self.assertFalse(stamped(self.account(passed=True)))
+        self.assertTrue(stamped(self.account(passed=True, dirty=True)))
+
+    def test_the_chat_says_not_verified_for_a_failed_integrity_check(self):
+        from run_consolidation import chat_lines
+        lines = chat_lines(self.brief(self.account(passed=False)))
+        self.assertIn("not verified", " ".join(lines).lower())
+
+
 class RetentionAppliesTests(unittest.TestCase):
     """Retention sets the Observability and Security estimators' ladder. Search disk is not scaled by it."""
 

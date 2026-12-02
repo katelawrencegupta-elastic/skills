@@ -316,7 +316,7 @@ class ConsolidationLayoutTests(unittest.TestCase):
         self.assertIn("<section class='sec'><h2>Appendix A</h2>", appendix)
         self.assertIn("<section class='sec newpage'><h2>Appendix B</h2>", appendix)
         self.assertIn("class='tbl'", html)
-        self.assertIn("class='consolidation'", html)
+        self.assertIn("class='consolidation", html)
         self.assertLess(appendix.find("Data used, and how the headline is calculated"), appendix.find("Quote integrity"))
 
     def test_raw_bulk_ingest_section_lists_each_deployment_with_its_calculation(self):

@@ -531,11 +531,29 @@ EXCLUDED_FROM_ESTIMATE = (
 )
 
 
+def draft_reasons_of(meta: dict | None, consolidation: dict | None) -> list[str]:
+    """Why a run is a draft, in the order a reader should act on them. Empty when it is verified.
+
+    A dirty checkout, a partial run (a failed sizing step the run went on from) and a quote that fails its own
+    integrity checks are all "not verified", and the PDF and the brief say so the same way.
+    """
+    meta = meta or {}
+    reasons = []
+    if (meta.get("method") or {}).get("uncommitted_changes"):
+        reasons.append("uncommitted changes")
+    if meta.get("draft"):
+        reasons.append("partial run")
+    if ((consolidation or {}).get("integrity") or {}).get("passed") is False:
+        reasons.append("integrity failed")
+    return reasons
+
+
 def consolidation_brief(acc: dict) -> dict:
     """Quote slice for the diagnostic skill. The account-summary brief stays separate."""
     m = acc.get("meta") or {}
     sz = acc.get("sizing") or {}
     cons = acc.get("consolidation") or {}
+    draft_reasons = draft_reasons_of(m, cons)
     est_in = sz.get("estimators") if isinstance(sz.get("estimators"), dict) else {}
     estimators = {}
     for key, entry in est_in.items():
@@ -579,7 +597,8 @@ def consolidation_brief(acc: dict) -> dict:
         "ech_recent_months": cons.get("ech_recent_months"),
         "ech_recent_months_priced": _priced_months_brief(cons.get("ech_recent_months_priced")),
         "estimate_months": cons.get("estimate_months"),
-        "draft": bool(m.get("draft")),
+        "draft": bool(draft_reasons),
+        "draft_reasons": draft_reasons,
         "notes": _ordered_notes(cons, sz),
         "limits": list(((sz.get("diagnostics") or {}).get("estimation_limits")) or []),
         "region_matches": _region_matches(est_in),

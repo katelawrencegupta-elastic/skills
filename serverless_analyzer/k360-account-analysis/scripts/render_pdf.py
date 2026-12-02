@@ -5323,7 +5323,8 @@ def render_consolidation_html(acc: dict) -> str:
     B.extend(cost_sizing_sections(acc, sizing=False, new_page=True, numbered=False))
     pricing_src = re.sub(r"\s*parent \S+ \([^)]*\)", "", str(svl.get("pricing_source") or "")).strip(" ·")
     B.append(section("Reconciliation and what to confirm before quoting", recon + f"<div class='foot'>Source: {foot_src}{(' · ' + esc(pricing_src)) if pricing_src else ''} · generated {esc(m.get('generated_at'))}{_method_bit(m)} · only estimator read-backs are quotable $</div>", new_page=True))
-    draft = bool(((m.get("method") or {}).get("uncommitted_changes")) or m.get("draft"))
+    # A quote that fails its own integrity checks is not verified, so it is stamped like a dirty tree is.
+    draft = bool(((m.get("method") or {}).get("uncommitted_changes")) or m.get("draft") or integrity_failed)
     title = f"{m.get('customer')} — serverless consolidation estimate" if hide_saving_words else f"{m.get('customer')} — serverless consolidation savings"
     return page(title, "".join(B), kind="consolidation", draft=draft)
 

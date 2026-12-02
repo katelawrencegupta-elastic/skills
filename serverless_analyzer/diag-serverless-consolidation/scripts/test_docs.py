@@ -349,6 +349,34 @@ class PageOrderTests(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+class FailurePolicyTableTests(unittest.TestCase):
+    """SKILL.md says, step by step, which failures stop a run, which leave a draft and which continue."""
+
+    @staticmethod
+    def _section() -> str:
+        text = (SKILL / "SKILL.md").read_text()
+        start = text.index("## When a step fails")
+        end = text.find("\n## ", start + 5)
+        return text[start:end if end != -1 else None]
+
+    def test_the_table_exists_and_names_every_outcome(self):
+        section = self._section()
+        for outcome in ("Stops the run", "Draft", "Continues"):
+            self.assertIn(outcome, section)
+
+    def test_every_limit_code_the_table_names_is_one_the_run_records(self):
+        import re
+        source = (HERE / "run_consolidation.py").read_text()
+        codes = sorted(set(re.findall(r"`([a-z][a-z]*(?:_[a-z]+)+)`", self._section())))
+        self.assertTrue(codes, "the table names no limit code")
+        self.assertEqual([c for c in codes if f'"{c}"' not in source], [])
+
+    def test_a_failed_integrity_check_is_a_draft_in_the_skill(self):
+        text = (SKILL / "SKILL.md").read_text()
+        self.assertIn("draft_reasons", text)
+        self.assertIn("integrity failed", text)
+
+
 class NoRetentionDefaultTests(unittest.TestCase):
     """A retention month is measured or absent. No default age or month stands in for it."""
 

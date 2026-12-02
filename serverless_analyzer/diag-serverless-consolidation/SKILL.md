@@ -44,17 +44,35 @@ The command prints `brief <path>`. That file is `<run_key>_consolidation_brief.j
 
 Quote only when `ingest_source` is `diagnostics`.
 
-Read from the brief: `savings`, `pricing_model`, `quotes`, `fleet`, `contract_rate`, `ech_scope`, `ml_eis_carryover`, `region_support`, `ech_recent_months`, `ech_recent_months_priced`, `estimate_months`, `draft`, `notes`, `limits`, `region_matches`, `per_cluster_plan`, `diagnostics_coverage`, `excluded_deployments`, `method`, `deployment_plan`, `metered_rates`, `estimators`, `links`, `integrity`, `search_power`, `support_tier`, `support_tier_source`, `ech_plan`, `support_uplift`, `search_allocation`, `excluded_from_estimate`.
+Read from the brief: `savings`, `pricing_model`, `quotes`, `fleet`, `contract_rate`, `ech_scope`, `ml_eis_carryover`, `region_support`, `ech_recent_months`, `ech_recent_months_priced`, `estimate_months`, `draft`, `draft_reasons`, `notes`, `limits`, `region_matches`, `per_cluster_plan`, `diagnostics_coverage`, `excluded_deployments`, `method`, `deployment_plan`, `metered_rates`, `estimators`, `links`, `integrity`, `search_power`, `support_tier`, `support_tier_source`, `ech_plan`, `support_uplift`, `search_allocation`, `excluded_from_estimate`.
 
 State these beside the price when you summarise it: the support tier and where it came from, the support dollars when `support_uplift` is set, that a region's Search traffic is measured together and divided across its deployments by store share when `search_allocation` is set, and what `excluded_from_estimate` leaves out. ECH capacity is billed by plan (`Cloud-<plan>_…` SKUs, no separate support line), so ECH already carries its plan in the rate; whether that matches the estimator's support percentage is not established from billing.
 
-When the scope is unavailable, the cover compares `ech_recent_months_priced` (`comparison`, `comparison_basis`, `stable`), not the whole-org `ech_recent_months`; otherwise it compares `savings.ech_list_mo`, which `comparison_basis` names. `draft` true means the run is not verified.
+When the scope is unavailable, the cover compares `ech_recent_months_priced` (`comparison`, `comparison_basis`, `stable`), not the whole-org `ech_recent_months`; otherwise it compares `savings.ech_list_mo`, which `comparison_basis` names. `draft` true means the run is not verified, and `draft_reasons` says why: `uncommitted changes`, `partial run` or `integrity failed`. The consolidation PDF carries the DRAFT stamp for every one of them.
 
 `method.uncommitted_changes` true means the checkout was dirty. Two runs are comparable only when `method` matches.
 
 ## Chat output contract
 
 `chat_lines` prints at most six bullets. Say "not verified" when the serverless monthly is missing, any integrity check failed, or the run is a draft. Otherwise give the serverless monthly. Then name every failed check. Then the top three `limits` by severity. Then the Drive folder and the consolidation PDF (not the account PDF or the appendix). Do not add a seventh bullet.
+
+## When a step fails
+
+The stage decides what a failure does. A run either stops, goes on as a draft, or goes on with a limit.
+
+| Step | Failure | Outcome |
+|---|---|---|
+| Gate | A tracked change, or an untracked script an import could pick up | Stops the run (exit 2). `--allow-dirty` goes on as a Draft. |
+| Preflight | Missing `.env` or org report | Stops the run. A missing Sheets venv or es3 library warns and carries `sheets_venv_missing`. |
+| Fetch | An org report with no daily billing series (week grain) | Stops the run. Run without `--reuse`. |
+| Diagnostic pull | A download still failing after its retries | Stops the run. `--allow-missing-diags` continues, and the cover lists what was not measured. |
+| Diagnostic pull | An active deployment with no bundle | Continues, and the deployment is left unpriced. `--unmeasured fail` stops the run. |
+| Proxy logs | A region's request logs cannot be read | Continues with `search_proxy_workload_missing`: that region is left unquoted, and Priced share or Search regions quoted may then fail the quote. |
+| Estimator sheets | The template layout no longer matches | Stops the run before a quote is written. |
+| Estimator sheets | The sizing, per-region or deployment-plan pass fails | Stops the run (exit 2). `--allow-partial` goes on as a Draft with `sizing_step_failed`, `regional_sizing_failed` or `deployment_plan_failed`. |
+| Build | The consolidation cannot be built | Continues with `consolidation_failed` or `diagnostics_unavailable` and no quote. |
+| Verdict | Any scored integrity check fails | A Draft: `draft_reasons` has `integrity failed` and the PDF is stamped. The PDF is still written. |
+| Output | Duplicate estimates, the PDF export or the upload fail | Continues with `estimate_dedupe_failed`, `pdf_export_failed` or `pdf_upload_failed`. |
 
 ## Gates
 
@@ -67,7 +85,7 @@ Confirm these from the brief. Do not open the sheet.
 - Search stays on the quote when EIS is incomplete. The cover says Search is quoted without EIS, and inference billed on ECH is context, not a price.
 - Serverless adds Enterprise support only (15% on the whole price), so the estimate always carries it, whatever the account's ECH plan is. `--support` accepts Enterprise (or Premium, the same) and Standard (no support), and refuses Gold and Platinum. The account's own plan is kept as `sizing.ech_plan` (from K360) and `ech_plan` in the brief. When serverless costs more than ECH for a deployment and that Enterprise uplift is at least half of the gap, the cover says so and names the deployment and the uplift in dollars. For an account on a lower plan (Platinum 10%, Gold 5%), the callout also says the estimate steps up to Enterprise and gives that step in dollars (`support_uplift.step_up_mo`), because the ECH rate carries the plan and not Enterprise. Whether the premium inside the ECH rate equals the plan's percentage is not established from billing, so say so when you quote the support share.
 - A US deployment in a region Elastic Cloud Serverless is not offered in is quoted in the offered region of the same provider that the `US_SWAPS` table names for it, and the cover says the region changed (`region_support.swapped`). A US region with no `US_SWAPS` entry is not swapped, and the quote says so (`stays_on_ech[].us_no_swap`). A deployment outside the US in such a region is not quoted. Its workload stays on ECH and is out of the comparison, and the cover and `region_support.stays_on_ech` say which deployments, which regions and what they bill. The supported regions are the Serverless regions page, read in `region_support.source_read`. When that table is more than 30 days old and it moved or kept a deployment, `limits` carries `region_table_stale`. A rejected region drops that whole solution, including Search. A region that is merely not on the estimator list is not rejected: it is priced at that provider's default and flagged, and `region_matches` in the brief says which region each sheet was written to.
-- `integrity.passed` is false when any scored check fails. Do not call a failed quote verified. A quote with no price at all fails "Quote priced", so an empty run is never a pass.
+- `integrity.passed` is false when any scored check fails. Do not call a failed quote verified: the brief is a draft (`draft_reasons` has `integrity failed`) and the PDF is stamped DRAFT, the same as for a dirty tree. A quote with no price at all fails "Quote priced", so an empty run is never a pass.
 - `stale_diagnostic_bundles` in `limits` means the newest bundle zip was more than 30 days old by file date, or the pull fell back to zips on disk. The quote measures the fleet as it was then. Pull fresh bundles before quoting it.
 - `integrity.confidence` is a different question: how much of the price was measured. Give the `band` (High, Moderate, Low) beside the monthly, and name `drivers` when it is not High. A quote can pass every check and still be Moderate. Rate window, Counter age, Rated ingest, Region fidelity, Search regions quoted, Retention basis, Retention month, Billing window, Priced share (when it passes with decommissioned deployments left out of it) and Estimator monotone (when the headline is one project per deployment) are warnings: they do not fail the quote, and `chat_lines` names them on their own line.
 - `ml_eis_carryover.monthly` is the ML-node ECU billed on ECH, carried to the serverless total as an EIS estimate (1 ECU = $1, before support). It is a placeholder, not an estimator read-back. `status` `incomplete` means none was carried and the serverless total is understated.
