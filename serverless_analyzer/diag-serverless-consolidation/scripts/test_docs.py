@@ -377,6 +377,33 @@ class FailurePolicyTableTests(unittest.TestCase):
         self.assertIn("integrity failed", text)
 
 
+class RunSectionTests(unittest.TestCase):
+    """The Run section says what has to be true before the first run, and what a run writes."""
+
+    @staticmethod
+    def _between(start: str, end: str) -> str:
+        text = (SKILL / "SKILL.md").read_text()
+        a = text.index(start)
+        b = text.index(end, a + len(start))
+        return text[a:b]
+
+    def test_the_first_run_prerequisites_are_stated(self):
+        section = self._between("## Before the first run", "## What a run writes")
+        for needle in ("--preflight", "--allow-dirty", "exit 2", "VPN", "daily", "--diags-dir"):
+            self.assertIn(needle, section)
+
+    def test_what_a_run_writes_to_drive_is_stated(self):
+        section = self._between("## What a run writes", "## Read the brief")
+        for needle in ("Drive", "--skip-pdf-upload", "trash", "--fresh", "plan_sheets"):
+            self.assertIn(needle, section)
+
+    def test_the_first_command_in_the_run_section_is_the_preflight(self):
+        text = (SKILL / "SKILL.md").read_text()
+        run = text[text.index("## Run"):text.index("## Before the first run")]
+        first = run[run.index("run_consolidation.py"):].split("\n\n", 1)[0]
+        self.assertIn("--preflight", first)
+
+
 class NoRetentionDefaultTests(unittest.TestCase):
     """A retention month is measured or absent. No default age or month stands in for it."""
 

@@ -25,6 +25,8 @@ Quote Serverless from diagnostic measurements. Reuse the K360 org report. Do not
 ```bash
 cd <project with .env>
 
+python <skill>/scripts/run_consolidation.py --org "ORG NAME" --preflight
+
 python <skill>/scripts/run_consolidation.py --org "ORG NAME" \
   --reuse ~/serverless_analyzer_artifacts/<customer>_<date>/<customer>_<date>_org_report.json
 
@@ -37,6 +39,23 @@ python <skill>/scripts/run_consolidation.py --org "ORG NAME" \
 ```
 
 `--exclude-deployment` removes a deployment from billing, bulk, store, counts, the plan, and every estimate. Monitoring-named deployments are excluded unless `--keep-monitoring` is set. Do not pass `--skip-diags`, `--skip-sizing`, or `--k360-ingest` unless the user asked for the K360 backup. `--lookback-days` defaults to 90 and cannot exceed 365. `--proxy-days` (default 7) sets how many complete UTC days of proxy request logs feed Search QPS, complexity and hour shares. Search needs `PROXY_LOGS_URL` and `PROXY_LOGS_API_KEY` in `.env` or the environment, and a region without proxy traffic is left unquoted. `--ech-scope priced` compares only deployments that received a serverless price. `--unmeasured exclude` leaves an active deployment with no bundle off both sides.
+
+## Before the first run
+
+- **Preflight.** `--preflight` checks `.env`, the Sheets venv, the es3 library, the age of the Serverless regions table and the admin host, and writes nothing. Run it first.
+- **A clean tree.** A tracked change, or an untracked script an import could pick up, stops the run with exit 2. `--allow-dirty` goes on and stamps the PDF DRAFT. Commit the change, or accept the stamp.
+- **A daily-grain org report.** `--reuse` needs a report with a daily billing series. A report fetched at week grain (`run_org_report.py` writes that) stops the run with "no daily billing series". Run without `--reuse` to fetch a daily one, or reuse a report written by `run_account_analysis.py` or `run_consolidation.py`.
+- **The VPN, for the bundle pull.** Pulling diagnostic bundles uses the admin API, which needs the VPN. Bundles already on disk are used with `--diags-dir <dir>` and need no VPN.
+- **Time.** With the bundles on disk a run took about four minutes (three runs on 2 December 2026 took 3:52, 4:47 and 3:25). An earlier run that pulled the bundles over the VPN took about 25 minutes, which was not re-timed.
+
+## What a run writes
+
+A run writes to Google Drive and does not ask first.
+
+- **Estimator sheets.** Each estimate is a copy of a golden template, in the customer's Drive folder, with the one-project-per-deployment sheets in `plan_sheets` under it. A sheet is replaced in place by its title, and `--fresh` makes a new copy instead.
+- **Duplicates are trashed.** After sizing, a run moves older same-titled copies of an estimate to the Drive trash (`dedupe: N duplicate estimate(s) trashed`).
+- **PDFs.** The account PDF, the consolidation PDF and the appendix are uploaded to the customer folder. A PDF is replaced in place by its title, so a rerun on the same date keeps its link. A new date is a new title and a new file. `--skip-pdf-upload` keeps them on disk only. It is the only switch for the PDFs.
+- **On disk.** The run folder holds the account JSON, the brief, the PDFs and the local estimate files.
 
 ## Read the brief
 
