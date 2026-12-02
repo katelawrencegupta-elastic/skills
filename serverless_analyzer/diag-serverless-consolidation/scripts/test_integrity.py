@@ -45,6 +45,45 @@ def _cover_pages(html: str) -> str:
     return "<section class='sec newpage'>".join([parts[0], *wanted])
 
 
+class EstimatorMonotoneUnderOneToOneTests(unittest.TestCase):
+    """A floor that prices above the 1:1 ceiling is a warning when the headline is the ceiling."""
+
+    RISING = [{"label": "Ceiling", "projects": 8, "monthly": 1000}, {"label": "Floor", "projects": 2, "monthly": 1200}]
+    ONE_TO_ONE = {"applies": True, "model": "1to1"}
+    FLOOR = {"applies": False, "model": "floor", "reason": "a project had no price"}
+
+    def test_a_rise_is_a_warning_when_the_headline_is_the_ceiling(self):
+        from quote_checks import _plan_row
+        row = _plan_row(self.RISING, self.ONE_TO_ONE)
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        self.assertLess(row["score"], 1.0)
+        self.assertIn("Floor (2 projects) $1,200 is above Ceiling (8 projects) $1,000", row["detail"])
+        self.assertIn("does not use", row["detail"])
+
+    def test_a_rise_still_blocks_when_the_headline_is_the_floor_or_unknown(self):
+        from quote_checks import _plan_row
+        self.assertFalse(_plan_row(self.RISING, self.FLOOR)["passed"])
+        self.assertFalse(_plan_row(self.RISING, None)["passed"])
+        self.assertFalse(_plan_row(self.RISING)["passed"])
+        self.assertNotIn("warning", _plan_row(self.RISING, self.FLOOR))
+
+    def test_a_flat_plan_is_unchanged_under_either_headline(self):
+        from quote_checks import _plan_row
+        flat = [{"label": "Ceiling", "projects": 8, "monthly": 1000}, {"label": "Floor", "projects": 2, "monthly": 900}]
+        for facts in (self.ONE_TO_ONE, self.FLOOR, None):
+            row = _plan_row(flat, facts)
+            self.assertEqual((row["score"], row["passed"]), (1.0, True))
+            self.assertNotIn("warning", row)
+
+    def test_the_score_passes_the_quote_and_lists_the_warning(self):
+        from quote_checks import integrity_score
+        scored = integrity_score({"plan": self.RISING, "headline_basis": self.ONE_TO_ONE})
+        row = next(c for c in scored["checks"] if c["check"] == "Estimator monotone")
+        self.assertTrue(row["passed"] and row["warning"])
+        self.assertNotIn("Estimator monotone", [c["check"] for c in scored["checks"] if c.get("passed") is False])
+
+
 class EstimatorMonotoneTests(unittest.TestCase):
     def test_a_rising_step_fails_the_quote_and_leaves_the_readback(self):
         from quote_checks import _plan_row
@@ -60,7 +99,7 @@ class EstimatorMonotoneTests(unittest.TestCase):
         self.assertTrue(_plan_row([{"label": "a", "projects": 2, "monthly": 100}, {"label": "b", "projects": 1, "monthly": 106}])["passed"])
         self.assertIsNone(_plan_row([{"label": "a", "projects": 1, "monthly": 100}])["score"])
 
-    def test_the_check_is_in_the_integrity_score(self):
+    def test_a_floor_above_the_one_to_one_ceiling_is_a_warning_in_the_score(self):
         acc = _quote_account(g28=10, e73=0)
         _stamp_reconciled_billing(acc)
         acc["sizing"]["quote_options"] = {"ech_scope": "all", "keep_serverless_spend": True, "min_priced_ecu_pct": 90, "unmeasured": "exclude"}
@@ -73,8 +112,11 @@ class EstimatorMonotoneTests(unittest.TestCase):
         ]}
         cons = build_consolidation(acc, None)
         row = next(r for r in cons["integrity"]["checks"] if r["check"] == "Estimator monotone")
-        self.assertFalse(row["passed"])
-        self.assertFalse(cons["integrity"]["passed"])
+        # The headline is the 1:1 ceiling, which the floor does not use, so a floor above it is a warning.
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
+        failed = [r["check"] for r in cons["integrity"]["checks"] if r.get("passed") is False]
+        self.assertNotIn("Estimator monotone", failed)
         self.assertEqual(cons["pricing_model"]["floor"]["serverless_mo"], 180)     # the read-back is still the dollar
         self.assertEqual(cons["pricing_model"]["model"], "1to1")
         self.assertEqual(cons["savings"]["serverless_mo"], 100)     # the headline is the one-project-per-deployment ceiling

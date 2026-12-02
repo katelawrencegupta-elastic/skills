@@ -267,6 +267,16 @@ class DocLintTests(unittest.TestCase):
         unlisted = keys - _brief_keys() - BRIEF_IDENTITY_KEYS
         self.assertEqual(sorted(unlisted), [])
 
+    def test_no_document_describes_the_retired_25_percent_steps(self):
+        """The plan is the ceiling and the floor. A step the code cannot produce must not be in the docs."""
+        hits = []
+        for path in DOCS + [SKILL.parent / "README.md"]:
+            text = path.read_text()
+            for phrase in ("round(previous", "−25%", "25% fewer", "at every step down to the floor", "## 2–5 projects"):
+                if phrase in text:
+                    hits.append(f"{path.name}: {phrase}")
+        self.assertEqual(hits, [])
+
 
 class NoRetentionDefaultTests(unittest.TestCase):
     """A retention month is measured or absent. No default age or month stands in for it."""

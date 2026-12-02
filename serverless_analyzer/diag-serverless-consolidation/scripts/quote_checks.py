@@ -450,15 +450,16 @@ def _priced_row(priced: dict | None) -> dict:
 
 
 # Packing projects together can only save money or hold it level: it removes a project's fixed ingest
-# and minimum search power. A step that costs more than the step before it means an estimator
-# returned a total that does not fall as the fleet merges (the es3 model is not additive, and the
-# Observability sheet's ladders are). The read-back stays the dollar; the quote does not pass.
+# and minimum search power. A floor that costs more than the ceiling means an estimator returned a total that
+# does not fall as the fleet merges (the es3 model is not additive, and the Observability sheet's ladders are).
+# The read-back stays the dollar. When the headline is the floor the quote does not pass. When the headline is
+# one project per deployment the floor is the consolidation option and not the price, so the rise is a warning.
 PLAN_RISE_SHARE = 0.02
 PLAN_RISE_FLOOR_USD = 5.0
 
 
-def _plan_row(plan: list[dict] | None) -> dict:
-    """Deployment-count bars must not rise as projects merge."""
+def _plan_row(plan: list[dict] | None, headline: dict | None = None) -> dict:
+    """Deployment-count bars must not rise as projects merge. A warning under the 1:1 headline, else a failure."""
     bars = [row for row in (plan or []) if isinstance(row.get("monthly"), (int, float)) and not isinstance(row.get("monthly"), bool)]
     if len(bars) < 2:
         return _integrity_row("Estimator monotone", None, None, "The deployment-count plan has fewer than two priced steps.")
@@ -473,10 +474,16 @@ def _plan_row(plan: list[dict] | None) -> dict:
     steps = len(bars) - 1
     if not rises:
         return _integrity_row("Estimator monotone", 1.0, True, f"{steps} merge steps, none costs more than the step before it.")
-    return _integrity_row(
-        "Estimator monotone", 1.0 - len(rises) / steps, False,
-        f"{len(rises)} of {steps} merge steps cost more than the step before: " + "; ".join(rises[:4]) + ".",
-    )
+    detail = f"{len(rises)} of {steps} merge steps cost more than the step before: " + "; ".join(rises[:4]) + "."
+    if (headline or {}).get("applies") and (headline or {}).get("model") == "1to1":
+        row = _integrity_row(
+            "Estimator monotone", 1.0 - len(rises) / steps, True,
+            detail + " The headline is one project per deployment, which the consolidated floor does not use, so the quote "
+            "is still produced. Consolidating would cost more than keeping the projects apart.",
+        )
+        row["warning"] = True
+        return row
+    return _integrity_row("Estimator monotone", 1.0 - len(rises) / steps, False, detail)
 
 
 def _headline_basis_row(block: dict | None) -> dict:
@@ -918,7 +925,7 @@ def integrity_score(facts: dict) -> dict:
     The quote passes only when every scored check passes its own bar: 100% of
     the checks, whatever the mean is. One failed check fails the quote. Rate
     window, Counter age, Rated ingest, Region fidelity, Retention basis,
-    Retention month, and Search regions quoted warn and do not fail the quote: the first two when their
+    Retention month, Search regions quoted, Billing window, and Estimator monotone (under the 1:1 headline) warn and do not fail the quote: the first two when their
     share is above 25%, Rated ingest when unrated store is above 10%, Region
     fidelity when a sheet was written to a substitute region, Retention basis
     when more than 10% of local store has no retention age, and Retention
@@ -939,7 +946,7 @@ def integrity_score(facts: dict) -> dict:
         _retention_month_row(facts.get("retention_month")),
         _rated_row(coverage),
         _priced_row(facts.get("priced")),
-        _plan_row(facts.get("plan")),
+        _plan_row(facts.get("plan"), facts.get("headline_basis")),
         _direct_row(list(facts.get("solutions") or [])),
         _line_row(facts.get("headline_monthly"), list(facts.get("lines") or [])),
         _year_row(list(facts.get("lines") or [])),

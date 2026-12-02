@@ -60,8 +60,41 @@ class DeploymentCountTests(unittest.TestCase):
             [plan["projects"] for plan in region_feature_plans(one)],
             [43, 1],
         )
-        from diag_inputs import reduction_counts
-        self.assertEqual(reduction_counts(35, 14), [35, 26, 20, 15, 14])
+
+    def test_the_plan_is_two_bars_whatever_the_fleet_size(self):
+        import diag_inputs
+        from diag_inputs import region_feature_plans
+        rows = [{"name": f"d{i}", "solution": "observability", "region": "aws-us-east-1", "bulk_gb_day": 5 + i, "store_gb": 10 + i} for i in range(20)]
+        plans = region_feature_plans(rows)
+        self.assertEqual([(p["label"], p["projects"]) for p in plans], [("Ceiling", 20), ("Floor", 1)])
+        self.assertEqual(plans[1]["from_projects"], 20)
+        self.assertEqual(sorted(len(g) for g in plans[0]["groups"]), [1] * 20)
+        self.assertEqual(len(plans[1]["groups"]), 1)
+        self.assertEqual(len(plans[1]["groups"][0]), 20)
+        # The 25%-step series is gone, not just hidden.
+        self.assertFalse(hasattr(diag_inputs, "reduction_counts"))
+
+    def test_a_fleet_with_one_pair_per_deployment_has_only_the_ceiling(self):
+        from diag_inputs import region_feature_plans
+        rows = [
+            {"name": "a", "solution": "observability", "region": "east", "bulk_gb_day": 1, "store_gb": 1},
+            {"name": "b", "solution": "search", "region": "east", "bulk_gb_day": 1, "store_gb": 1},
+        ]
+        plans = region_feature_plans(rows)
+        self.assertEqual([(p["label"], p["projects"]) for p in plans], [("Ceiling", 2)])
+        self.assertEqual([(p["label"], p["projects"]) for p in region_feature_plans(rows[:1])], [("Ceiling", 1)])
+        self.assertEqual(region_feature_plans([]), [])
+
+    def test_the_ceiling_puts_the_largest_bulk_first_and_the_floor_the_largest_store_first(self):
+        from diag_inputs import region_feature_plans
+        rows = [
+            {"name": "small", "solution": "observability", "region": "east", "bulk_gb_day": 1, "store_gb": 100},
+            {"name": "big", "solution": "observability", "region": "east", "bulk_gb_day": 9, "store_gb": 5},
+            {"name": "w", "solution": "search", "region": "west", "bulk_gb_day": 1, "store_gb": 1},
+        ]
+        plans = region_feature_plans(rows)
+        self.assertEqual([g[0]["name"] for g in plans[0]["groups"]], ["big", "small", "w"])
+        self.assertEqual([sorted(r["name"] for r in g) for g in plans[1]["groups"]], [["big", "small"], ["w"]])
 
     def test_ceiling_roster_matches_the_cover_count(self):
         from size_serverless import plan_roster
