@@ -1335,6 +1335,32 @@ class RolloverLifetimeTests(unittest.TestCase):
         self.assertAlmostEqual(row["retention_rollover_days"], 0.0, places=3)
         self.assertEqual(row["retention_rollover_unknown_bytes"], self.GB)
 
+    def _undated_stream(self, *, hot=None):
+        """Two generations of one ILM data stream whose creation and rollover dates the bundle did not record."""
+        names = [".ds-logs-app-000001", ".ds-logs-app-000002"]
+        phases = {"delete": {"min_age": "10d"}}
+        if hot is not None:
+            phases["hot"] = {"actions": {"rollover": {"max_age": hot}}}
+        return {
+            "diag/nodes_stats.json": self.NODE,
+            "diag/commercial/data_stream.json": {"data_streams": [{"name": "logs-app", "indices": [{"index_name": n} for n in names]}]},
+            "diag/commercial/ilm_explain.json": {"indices": {n: {"managed": True, "policy": "p", "phase": "hot", "action": "rollover"} for n in names}},
+            "diag/commercial/ilm_policies.json": {"p": {"policy": {"phases": phases}}},
+            "diag/indices_stats.json": self._stats(names),
+        }
+
+    def test_a_rolled_generation_with_unreadable_dates_is_counted_as_unknown_not_as_zero_hot_days(self):
+        row = _analyze(self._undated_stream())
+        # Neither generation can be timed, and neither is standalone: both are in a rollover series.
+        self.assertAlmostEqual(row["retention_days"], 10.0, places=3)             # a floor: min_age alone
+        self.assertEqual(row["retention_rollover_unknown_bytes"], 2 * self.GB)
+
+    def test_a_rolled_generation_with_unreadable_dates_takes_the_policys_rollover_max_age(self):
+        row = _analyze(self._undated_stream(hot="7d"))
+        self.assertAlmostEqual(row["retention_days"], 17.0, places=3)
+        self.assertAlmostEqual(row["retention_rollover_days"], 7.0, places=3)
+        self.assertEqual(row["retention_rollover_unknown_bytes"], 0)
+
     def test_an_index_outside_a_rollover_series_is_aged_from_creation(self):
         row = _analyze({
             "diag/nodes_stats.json": self.NODE,

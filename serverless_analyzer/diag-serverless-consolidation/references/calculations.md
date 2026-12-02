@@ -112,7 +112,7 @@ A step that ran degraded is a limit too, not a line on the terminal. `run_consol
 | `search_quote_window_telemetry` | Search was left out because its workload could not be read from the proxy request logs at all: no region came back, or `PROXY_LOGS_URL` and `PROXY_LOGS_API_KEY` are missing. `search_proxy_workload_missing` is the per-region form of the same failure |
 | `eis_data_incomplete` | Filtered EIS billing could not be verified for the quote window. No EIS dollar was added, and Search is quoted without it |
 | `retention_month_missing` | No retention could be ascertained, so no month was written and Observability and Security were not quoted. No default stands in for it |
-| `retention_rollover_unknown` | Some aged store is in a write index with no rolled generation to measure its time in hot from and no rollover `max_age` on its policy. No rollover time was added to it, so the month is a floor for that store |
+| `retention_rollover_unknown` | Some aged store is in a rollover series (a write index with no rolled generation to measure from, or a rolled generation whose dates the bundle did not record) and its policy has no rollover `max_age`. No rollover time was added to it, so the month is a floor for that store |
 | `retention_unaged` | Some store has no ILM delete phase and no data-stream retention. It is left out of the retention average, with no default age |
 | `search_proxy_workload_missing` | Search in a region was not priced: the proxy logs returned no external traffic for its Search deployments, the logs could not be read after retries, or the bundles show no documents to size an average document from (a missing bulk rate alone no longer drops a region: see `search_ingest_unmeasured`). The note names the region and the reason. Other regions still price |
 | `search_ingest_unmeasured` | A Search region's bundles measured no bulk rate (plain indices, no data stream, write alias or rollover). Its traffic is measured from the proxy logs and its average document from store over documents, and ingest is set to a floor of 0.01 docs/s, so the price understates any real ingest |
@@ -178,8 +178,8 @@ The time in hot is read from the bundle, per index, in this order:
 
 1. A generation that has rolled over: the ILM rollover time (`lifecycle_date_millis`) minus its creation, else the next generation's creation minus its own. The second is what a data stream lifecycle has, since it has no ILM explain. A series is a data stream, or the indices under one write alias up to the write index.
 2. The write index, which has not rolled yet: the median of its rolled siblings.
-3. A write index with no rolled sibling: its policy's hot-phase rollover `max_age`, an upper bound because a size trigger can fire first.
-4. Otherwise nothing is added and that store is counted in `retention_rollover_unknown_bytes`, so the quote carries `retention_rollover_unknown`. The month is then a floor for that store.
+3. An index in a rollover series whose time in hot could not be measured (a write index with no rolled sibling, or a rolled generation whose creation and rollover dates the bundle did not record): its policy's hot-phase rollover `max_age`, an upper bound because a size trigger can fire first.
+4. Otherwise nothing is added and that store, a write index or a rolled generation alike, is counted in `retention_rollover_unknown_bytes`, so the quote carries `retention_rollover_unknown`. The month is then a floor for that store.
 
 An index outside any rollover series (a standalone index under a delete policy) has its age counted from creation and gets nothing added. The extra time is added before the month is averaged and rounded up, so some accounts step up a whole month.
 

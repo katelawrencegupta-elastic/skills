@@ -887,7 +887,7 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
     # sat in hot plus that age. The stored volume the estimator prices is rate x that lifetime, not rate x min_age.
     series_ret, _stream_write, _alias_write = series_members(streams, alias, explain, created)
     hot_days = rollover_days(series_ret, explain, created)
-    write_indices = {family[-1] for family in series_ret.values()}
+    in_series = {name for family in series_ret.values() for name in family}
     by_age: dict[float, float] = defaultdict(float)
     base_age_bytes = 0.0          # sum of the delete or retention age alone x store, the figure before rollover is added
     rollover_day_bytes = 0.0      # sum of time in hot x store
@@ -938,8 +938,10 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
             continue
         base = float(age)
         hot = hot_days.get(ix)
-        if hot is None and ix in write_indices:
-            # The write index has not rolled yet, and nothing rolled before it in this bundle to measure from.
+        if hot is None and ix in in_series:
+            # The write index has not rolled yet and nothing rolled before it to measure from, or a rolled
+            # generation whose creation and rollover dates the bundle did not record. Either way it is in a
+            # rollover series and has a time in hot that could not be measured, so it is not a standalone index.
             # The policy's rollover max_age is an upper bound on time in hot. With neither, no rollover time
             # is added (a floor) and the store is counted so the quote can say so.
             hot = hot_rollover_max_age_days(policies, info.get("policy")) if info.get("managed") else None
