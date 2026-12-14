@@ -306,7 +306,12 @@ def preflight(args, *, network: bool = True) -> list[dict]:
             row("org report", False, f"--reuse not found: {path}")
         else:
             try:
-                daily = (json.loads(path.read_text()).get("ecu") or {}).get("daily_totals")
+                report = json.loads(path.read_text())
+                # An account JSON keeps the series at ecu.daily_totals. A raw fetch_org.py report
+                # (the file --reuse takes) keeps it as chart.days at day grain.
+                daily = (report.get("ecu") or {}).get("daily_totals")
+                if not daily and (report.get("chart") or {}).get("grain") == "day":
+                    daily = (report.get("chart") or {}).get("days")
             except Exception as exc:  # noqa: BLE001
                 row("org report", False, f"could not be read ({exc!r})")
             else:
