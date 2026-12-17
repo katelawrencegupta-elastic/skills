@@ -140,6 +140,29 @@ def peak_window_limits(workload: dict | None) -> list[tuple[str, str]]:
     return out
 
 
+def approximate_peak_limits(workload: dict | None) -> list[tuple[str, str]]:
+    """(where, detail) for each region or deployment read with hours merged from separate deployment groups.
+
+    A span that the gateway kept refusing is read for two groups of deployments and added up (`proxy_logs._merge_groups`).
+    Requests are exact. The peak-minute QPS is the sum of the groups' own peaks, which is an upper bound, and the
+    p90 and p99 are request-weighted. So the QPS can be overstated and the price with it. It cannot be understated.
+    """
+    out = []
+    for region, block in sorted(((workload or {}).get("regions") or {}).items()):
+        places = [(f"Search in {region}", block or {})]
+        places += [(f"Search in {region} ({name})", own or {}) for name, own in sorted(((block or {}).get("by_deployment") or {}).items())]
+        for where, own in places:
+            hours = int(own.get("approximate_hours") or 0)
+            if hours > 0:
+                out.append((region, (
+                    f"{where}: {hours} hour(s) could not be read in one call "
+                    "and were read for two groups of deployments and added up. Their peak QPS is the sum of the groups' "
+                    "own peaks, an upper bound, so the QPS and the price can be overstated, never understated. "
+                    "Rerun, or use fewer proxy days, to read them whole."
+                )))
+    return out
+
+
 def ingest_basis_limits(workload: dict | None) -> list[tuple[str, str]]:
     """(region, detail) for each region whose average document is the stored size, not the bulk payload."""
     out = []
@@ -214,6 +237,7 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
             "search": proxy["search"], "ingest": ingest, "source": SOURCE, "deployments": row["names"],
             "window_days": proxy["window_days"], "window_start": proxy["window_start"], "window_end": proxy["window_end"],
             "sampled_hours": proxy["sampled_hours"], "cached_days": proxy.get("cached_days", 0),
+            "approximate_hours": proxy.get("approximate_hours", 0),
             "quote_window_telemetry": _telemetry("complete", proxy),
         }
         if per_deployment and len(row.get("deps") or {}) >= 2:
@@ -294,6 +318,7 @@ def _read_each_deployment(row: dict, base: str, key: str, *, days: int, now, run
             "search": proxy["search"], "ingest": ingest, "source": SOURCE,
             "window_days": proxy["window_days"], "window_start": proxy["window_start"], "window_end": proxy["window_end"],
             "sampled_hours": proxy["sampled_hours"], "cached_days": proxy.get("cached_days", 0),
+            "approximate_hours": proxy.get("approximate_hours", 0),
             "quote_window_telemetry": _telemetry("complete", proxy),
         }
     return blocks, errors

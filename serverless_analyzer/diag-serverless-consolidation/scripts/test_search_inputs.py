@@ -179,6 +179,38 @@ class NonPeakAbovePeakTests(unittest.TestCase):
         self.assertEqual([region for region, _detail in limits], ["us-east-1"])
 
 
+class ApproximatePeakTests(unittest.TestCase):
+    def test_a_region_with_merged_hours_is_named_with_the_count(self):
+        wl = {"regions": {"us-east-1": {"approximate_hours": 5}, "eu": {"approximate_hours": 0}, "ap": {}}}
+        out = si.approximate_peak_limits(wl)
+        self.assertEqual([region for region, _ in out], ["us-east-1"])
+        self.assertIn("5 hour(s)", out[0][1])
+        self.assertIn("overstated", out[0][1])
+
+    def test_a_deployment_read_with_merged_hours_is_named_on_its_own(self):
+        wl = {"regions": {"us-east-1": {"approximate_hours": 0, "by_deployment": {"s-1": {"approximate_hours": 2}, "s-2": {}}}}}
+        out = si.approximate_peak_limits(wl)
+        self.assertEqual(len(out), 1)
+        self.assertIn("(s-1)", out[0][1])
+
+    def test_nothing_is_reported_for_exact_reads_or_missing_workloads(self):
+        self.assertEqual(si.approximate_peak_limits(None), [])
+        self.assertEqual(si.approximate_peak_limits({"regions": {"a": {"approximate_hours": 0}}}), [])
+        self.assertEqual(si.approximate_peak_limits({"regions": {"a": None}}), [])
+
+    def test_the_count_travels_from_the_proxy_read_into_the_region_block(self):
+        from unittest import mock
+        real = si.proxy_logs.search_workload
+
+        def merged(*a, **k):
+            return {**real(*a, **k), "approximate_hours": 3}
+
+        with mock.patch.object(si.proxy_logs, "search_workload", merged):
+            wl = si.regional_workloads(acc(), "https://x", "k", days=7, now=datetime(2026, 11, 23, 9, tzinfo=timezone.utc), run=fake_run, workers=1)
+        self.assertTrue(any(b.get("approximate_hours") == 3 for b in wl["regions"].values() if b.get("search")))
+        self.assertTrue(si.approximate_peak_limits(wl))
+
+
 class WorkloadTests(unittest.TestCase):
     now = datetime(2026, 11, 23, 9, tzinfo=timezone.utc)
 
