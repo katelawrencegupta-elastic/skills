@@ -1771,5 +1771,18 @@ class CloudRowProviderTest(unittest.TestCase):
         self.assertEqual(rows["aws-one"]["provider"], "AWS")
 
 
+class SkuParseTest(unittest.TestCase):
+    def test_gcp_sku_without_plan_prefix_parses(self):
+        from k360_infra import parse_sku
+        p = parse_sku("gcp.es.datawarm.n2.68x10x190_gcp-europe-west3_16384_2")
+        self.assertEqual((p["provider"], p["tier"], p["region"], p["zones"], p["ram_mb"]), ("GCP", "datawarm", "europe-west3", 2, 16384))
+        self.assertIsNone(p["plan"])
+
+    def test_prefixed_sku_keeps_its_plan_and_transfer_sku_is_not_capacity(self):
+        from k360_infra import parse_sku
+        self.assertEqual(parse_sku("Cloud-Enterprise_aws.es.datahot.c6gd_us-east-1_3502080_3")["plan"], "Enterprise")
+        self.assertIsNone(parse_sku("gcp.data-transfer-inter-node"))
+
+
 if __name__ == "__main__":
     unittest.main()
