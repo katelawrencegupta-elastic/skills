@@ -50,7 +50,7 @@ from run_account_analysis import (  # noqa: E402
 )
 
 
-from constants import DIAGNOSTIC_STALE_DAYS, EXCLUDED_FROM_ESTIMATE, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
+from constants import DIAGNOSTIC_STALE_DAYS, EXCLUDED_FROM_ESTIMATE, PER_DEPLOYMENT_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
 
 
 def _run(cmd: list[str]) -> None:
@@ -202,7 +202,7 @@ def _retention_label(diagnostic: bool, retention_months: int | None, retention_d
     return "one year (12 months)"
 
 
-def method_stamp(lookback_days: int, *, diagnostic: bool = True, retention_months: int | None = 12, retention_days: int | None = None, index_average: bool = False) -> dict:
+def method_stamp(lookback_days: int, *, diagnostic: bool = True, retention_months: int | None = 12, retention_days: int | None = None, index_average: bool = False, search_per_deployment: bool = False) -> dict:
     """Which code and which rules produced this run.
 
     Two runs of one customer can only be compared when they carry the same stamp.
@@ -239,6 +239,9 @@ def method_stamp(lookback_days: int, *, diagnostic: bool = True, retention_month
         "untracked_ignored": ignored,
         "ingest_basis": "metered diagnostic bulk" if diagnostic else "K360 stored GB ÷ assumed retention",
         "ech_dollars": "k360_cost",
+        # Two quotes are comparable only when this matches: one reads each deployment's own Search traffic, the other
+        # divides its region's by store share.
+        "search_traffic": "measured per deployment" if search_per_deployment else "region, split by store share",
         "quote_window_days": int(lookback_days),
         "retention": _retention_label(diagnostic, retention_months, retention_days, index_average=index_average),
         "integrity_pass": "every check",
@@ -1005,6 +1008,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         retention_months=_written_months(diag, args),
         retention_days=(diag.get("meta") or {}).get("retention_days"),
         index_average=bool((diag.get("meta") or {}).get("retention_index_count")),
+        search_per_deployment=bool(getattr(args, "search_per_deployment", False)),
     )
     if download_failed:
         diag["sizing"].setdefault("diagnostics", {})["download_failed"] = download_failed
@@ -1027,15 +1031,20 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         base, key = search_inputs.settings(env)
         # Each region gets its own budget, so one slow region cannot leave the next ones unread. The whole
         # read's budget is that many budgets, and fetch_with_budget's backstop follows it.
-        regions_to_read = max(1, len(search_inputs.search_region_rows(diag)))
+        region_rows = search_inputs.search_region_rows(diag)
+        regions_to_read = max(1, len(region_rows))
+        per_deployment = bool(getattr(args, "search_per_deployment", False))
+        # Each deployment of a region with two or more Search deployments gets a read of its own on top.
+        deployments_to_read = sum(len(r.get("deps") or {}) for r in region_rows.values() if len(r.get("deps") or {}) >= 2) if per_deployment else 0
         fetched = fetch_proxy_workloads(
             lambda deadline: search_inputs.regional_workloads(
                 diag, base, key, days=int(getattr(args, "proxy_days", 7) or 7), deadline=deadline,
                 region_budget_s=QUOTE_TELEMETRY_BUDGET_S,
                 cache_dir=folder.parent / ".proxy_cache", use_cache=not args.fresh,
+                per_deployment=per_deployment, deployment_budget_s=PER_DEPLOYMENT_TELEMETRY_BUDGET_S,
             ),
             lock_path=folder.parent / ".telemetry.lock",
-            budget_s=QUOTE_TELEMETRY_BUDGET_S * regions_to_read,
+            budget_s=QUOTE_TELEMETRY_BUDGET_S * regions_to_read + PER_DEPLOYMENT_TELEMETRY_BUDGET_S * deployments_to_read,
         )
         cached = sum(int(b.get("cached_days") or 0) for b in (fetched.get("regions") or {}).values())
         if cached:

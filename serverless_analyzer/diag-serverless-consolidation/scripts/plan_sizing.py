@@ -352,7 +352,8 @@ def _search_payload(group: list[dict], *, workload: dict, region_search_gb: dict
     stored = sum(float(row.get("store_gb") or 0) for row in group)
     region = str(group[0].get("region") or "")
     provider = str(group[0].get("provider") or "")
-    block, share_of, err = project_inputs(workload, region, stored, region_search_gb.get(region, 0.0), org_gb)
+    names = [str(row.get("name")) for row in group if row.get("name")]
+    block, share_of, err = project_inputs(workload, region, stored, region_search_gb.get(region, 0.0), org_gb, names=names)
     if err:
         return None, f"Deployment-count plan was not priced: {err}"
     return {

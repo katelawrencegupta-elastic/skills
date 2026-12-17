@@ -1784,5 +1784,25 @@ class SkuParseTest(unittest.TestCase):
         self.assertIsNone(parse_sku("gcp.data-transfer-inter-node"))
 
 
+class SearchPerDeploymentMethodTest(unittest.TestCase):
+    def test_method_stamp_says_how_search_traffic_was_read(self):
+        from run_consolidation import method_stamp
+        self.assertEqual(method_stamp(90)["search_traffic"], "region, split by store share")
+        self.assertEqual(method_stamp(90, search_per_deployment=True)["search_traffic"], "measured per deployment")
+
+    def test_search_payload_hands_a_one_deployment_group_its_own_traffic(self):
+        from plan_sizing import _search_payload
+        workload = {"regions": {"r1": {"search": {"peak": {"qps": 9.0}}, "by_deployment": {"a": {"search": {"peak": {"qps": 1.0}}}}}}}
+        group = [{"name": "a", "region": "r1", "provider": "AWS", "store_gb": 2.0}]
+        payload, err = _search_payload(group, workload=workload, region_search_gb={"r1": 10.0}, org_gb=10.0, support="Enterprise")
+        self.assertIsNone(err)
+        self.assertEqual(payload["workload"]["search"]["peak"]["qps"], 1.0)
+        self.assertEqual(payload["org_stored_gb"], 2.0)
+        packed = group + [{"name": "b", "region": "r1", "provider": "AWS", "store_gb": 8.0}]
+        payload, _ = _search_payload(packed, workload=workload, region_search_gb={"r1": 10.0}, org_gb=10.0, support="Enterprise")
+        self.assertEqual(payload["workload"]["search"]["peak"]["qps"], 9.0)
+        self.assertEqual(payload["org_stored_gb"], 10.0)
+
+
 if __name__ == "__main__":
     unittest.main()

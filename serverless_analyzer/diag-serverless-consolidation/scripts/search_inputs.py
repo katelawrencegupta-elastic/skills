@@ -48,6 +48,15 @@ def search_region_rows(acc: dict) -> dict[str, dict]:
         })
         row["names"].append(dep["name"])
         row["ids"].append(str(dep["deployment_id"]).lower())
+        # The same fields for this deployment alone: `--search-per-deployment` reads its own traffic and sizes its
+        # own ingest from them.
+        row.setdefault("deps", {})[dep["name"]] = {
+            "names": [dep["name"]], "ids": [str(dep["deployment_id"]).lower()],
+            "daily_raw_gb": float(dep.get("daily_raw_gb") or 0), "store_bytes": int(dep.get("store_bytes") or 0),
+            "docs_count": int(dep.get("docs_count") or 0), "bulk_counter_bytes": int(dep.get("bulk_counter_bytes") or 0),
+            "indexed_docs": int(dep.get("indexed_docs") or 0),
+            "counters_complete": not (float(dep.get("daily_raw_gb") or 0) > 0 and int(dep.get("indexed_docs") or 0) <= 0),
+        }
         row["daily_raw_gb"] += float(dep.get("daily_raw_gb") or 0)
         row["store_bytes"] += int(dep.get("store_bytes") or 0)
         row["docs_count"] += int(dep.get("docs_count") or 0)
@@ -163,8 +172,16 @@ PROXY_WORKERS = 1
 def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs.DEFAULT_DAYS,
                        now: datetime | None = None, run=proxy_logs.run_esql, workers: int = PROXY_WORKERS,
                        deadline: float | None = None, region_budget_s: float | None = None,
-                       cache_dir=None, use_cache: bool = True) -> dict:
+                       cache_dir=None, use_cache: bool = True, per_deployment: bool = False,
+                       deployment_budget_s: float | None = None) -> dict:
     """The workload the estimators read: one exact block per region plus an org-wide sum.
+
+    With `per_deployment`, a region with two or more Search deployments is also read once per deployment, and
+    each result is kept under the region's `by_deployment`. The one-project-per-deployment price then takes a
+    deployment's own measured traffic (`project_inputs`) instead of its store share of the regional rate. The
+    region block is unchanged, so the floor and the regional sheets price as before. A deployment whose own read
+    fails is listed under `by_deployment_errors` and keeps the store share. `deployment_budget_s` is the time
+    each of those reads may take, as `region_budget_s` is for a region.
 
     The org-wide block exists for the what-if deployment-count bars, which still split it by store
     share. It adds the regions' recommended QPS, takes the slowest region's query time and the mean hour share.
@@ -199,6 +216,13 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
             "sampled_hours": proxy["sampled_hours"], "cached_days": proxy.get("cached_days", 0),
             "quote_window_telemetry": _telemetry("complete", proxy),
         }
+        if per_deployment and len(row.get("deps") or {}) >= 2:
+            own_blocks, own_errors = _read_each_deployment(
+                row, ingest, base, key, days=days, now=now, run=run, workers=workers, deadline=deadline,
+                budget_s=deployment_budget_s, cache_dir=cache_dir, use_cache=use_cache)
+            regions[region]["by_deployment"] = own_blocks
+            if own_errors:
+                regions[region]["by_deployment_errors"] = own_errors
     good = [b for b in regions.values() if b.get("search")]
     out: dict = {"source": SOURCE, "regions": regions, "errors": errors}
     if not good:
@@ -240,6 +264,37 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
     return out
 
 
+def _read_each_deployment(row: dict, region_ingest: dict, base: str, key: str, *, days: int, now, run, workers: int,
+                          deadline: float | None, budget_s: float | None, cache_dir, use_cache: bool) -> tuple[dict, dict]:
+    """(blocks, errors) for each Search deployment of one region, read on its own deployment id."""
+    blocks: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+    for name, dep in row["deps"].items():
+        began = time.monotonic()
+        own = deadline
+        if budget_s is not None:
+            own = began + budget_s if deadline is None else min(deadline, began + budget_s)
+        try:
+            proxy = proxy_logs.search_workload(base, key, dep["ids"], days=days, now=now, run=run, workers=workers, deadline=own,
+                                               cache_dir=cache_dir, use_cache=use_cache)
+        except (ValueError, RuntimeError) as exc:
+            proxy_logs._log(f"deployment {name}: UNREAD after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
+            errors[name] = str(exc)
+            continue
+        try:
+            ingest = ingest_from_diagnostics(dep)
+        except ValueError:
+            ingest = region_ingest
+        proxy_logs._log(f"deployment {name}: read in {time.monotonic() - began:.1f}s")
+        blocks[name] = {
+            "search": proxy["search"], "ingest": ingest, "source": SOURCE,
+            "window_days": proxy["window_days"], "window_start": proxy["window_start"], "window_end": proxy["window_end"],
+            "sampled_hours": proxy["sampled_hours"], "cached_days": proxy.get("cached_days", 0),
+            "quote_window_telemetry": _telemetry("complete", proxy),
+        }
+    return blocks, errors
+
+
 def settings(env: dict) -> tuple[str, str]:
     """PROXY_LOGS_URL and PROXY_LOGS_API_KEY from .env, or the process environment."""
     merged = {k: env.get(k) or os.environ.get(k) for k in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY")}
@@ -252,7 +307,8 @@ def search_allocation(acc: dict) -> dict | None:
     The proxy logs are read for a region's Search deployments together, so the regional QPS is measured and the
     split between deployments is not. `project_inputs` gives each deployment's own sheet its share of the
     region's Search store. A region with one Search deployment is exact. The share is the only thing a
-    deployment's Search price rests on that was not measured for that deployment.
+    deployment's Search price rests on that was not measured for that deployment. With `--search-per-deployment`
+    a deployment's own traffic is read, and its `traffic` is `measured`; `basis` says whether all, some or none were.
     """
     workload_regions = (acc.get("workload") or {}).get("regions")
     if not isinstance(workload_regions, dict):
@@ -268,8 +324,10 @@ def search_allocation(acc: dict) -> dict | None:
         if (dep.get("solution") or "search") != "search" or not dep.get("deployment_id"):
             continue
         region = region_by_name.get(dep.get("name")) or "unknown region"
-        if (workload_regions.get(region) or {}).get("search"):
-            by_region[region].append({"name": dep.get("name"), "store_bytes": float(dep.get("store_bytes") or 0)})
+        block = workload_regions.get(region) or {}
+        if block.get("search"):
+            measured = bool(((block.get("by_deployment") or {}).get(dep.get("name")) or {}).get("search"))
+            by_region[region].append({"name": dep.get("name"), "store_bytes": float(dep.get("store_bytes") or 0), "measured": measured})
     regions = {}
     for region, deps in by_region.items():
         total = sum(d["store_bytes"] for d in deps)
@@ -278,13 +336,17 @@ def search_allocation(acc: dict) -> dict | None:
         regions[region] = {
             "store_gb": round(total / BYTES_PER_GB, 2),
             "deployments": [
-                {"name": d["name"], "store_share_pct": round(100 * d["store_bytes"] / total, 1)}
+                {"name": d["name"], "store_share_pct": round(100 * d["store_bytes"] / total, 1),
+                 "traffic": "measured" if d["measured"] else "store_share"}
                 for d in sorted(deps, key=lambda d: -d["store_bytes"])
             ],
         }
     if not regions:
         return None
-    return {"basis": "store_share", "regions": regions}
+    flags = [d["traffic"] == "measured" for r in regions.values() for d in r["deployments"]]
+    # `per_deployment`: every deployment's own traffic was read (--search-per-deployment). `mixed`: some reads failed.
+    basis = "per_deployment" if all(flags) else "mixed" if any(flags) else "store_share"
+    return {"basis": basis, "regions": regions}
 
 
 def regional_block(workload: dict | None, region: str) -> dict | None:
@@ -310,7 +372,8 @@ def exact_inputs(workload: dict | None, region: str, stored_gb: float, org_gb: f
     return block, stored_gb
 
 
-def project_inputs(workload: dict | None, region: str, stored_gb: float, region_search_gb: float, org_gb: float) -> tuple[dict | None, float, str | None]:
+def project_inputs(workload: dict | None, region: str, stored_gb: float, region_search_gb: float, org_gb: float,
+                   names: list[str] | None = None) -> tuple[dict | None, float, str | None]:
     """(workload, store the share is taken against, error) for one packed Search project in a region.
 
     A project takes its own region's measured workload, scaled by its share of that region's Search store.
@@ -322,6 +385,11 @@ def project_inputs(workload: dict | None, region: str, stored_gb: float, region_
     regions = (workload or {}).get("regions")
     block = regional_block(workload, region)
     if block is not None and block.get("search"):
+        # A project that is one deployment, with its own traffic read (`--search-per-deployment`), takes that
+        # traffic as measured: the store it is shared against is its own, so the sheet scales nothing.
+        own = (block.get("by_deployment") or {}).get(names[0]) if names and len(names) == 1 else None
+        if own and own.get("search"):
+            return {k: v for k, v in {**block, **own}.items() if k not in ("by_deployment", "by_deployment_errors")}, float(stored_gb), None
         return block, float(region_search_gb or stored_gb), None
     if isinstance(regions, dict):
         return None, 0.0, f"Search in {region or 'the project'} has no measured proxy-log workload."

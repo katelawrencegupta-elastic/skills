@@ -280,6 +280,7 @@ def parse_args(argv=None, description: str | None = None):
     ap.add_argument("--allow-dirty", action="store_true", help="Run even when serverless_analyzer has uncommitted changes. The PDF is marked DRAFT.")
     ap.add_argument("--allow-partial", action="store_true", help="Keep going when a sizing step fails. The PDF is DRAFT and shows no saving.")
     ap.add_argument("--allow-nearest-region", action="store_true", help="When the provider default is also absent, price the nearest same-provider region. A region that is not listed is otherwise priced as AWS us-east-1, Azure eastus, or GCP us-east1. Integrity still fails.")
+    ap.add_argument("--search-per-deployment", action="store_true", help="Consolidation only: read each Search deployment's own traffic from the proxy logs (after its region's) and price the one-project-per-deployment projects on it, instead of dividing the region's traffic by store share. Slower (one more read per deployment). The run is keyed apart from the default run and the method stamp records it")
     ap.add_argument("--proxy-days", type=int, default=7, help="Consolidation only: complete UTC days of service proxy request logs to read for Search QPS, complexity and hour shares (default 7)")
     ap.add_argument("--search-notebook", action="store_true", help="Price Search with the es3-estimator notebook library instead of the Search estimator sheet (the default)")
     ap.add_argument("--support", default=None, type=lambda v: str(v).strip().title(), choices=["Enterprise", "Premium", "Standard"], help="Support on the serverless estimate: Enterprise (15%%, the default; Premium is the same) or Standard (none). Serverless adds Enterprise support only, so Gold and Platinum are not accepted.")
@@ -510,6 +511,11 @@ def prepare_account(args):
     if getattr(args, "ingest_overrides", None):
         # A sensitivity case never shares a run folder, a Drive title or a PDF with the measured run.
         run_key = f"{run_key}_ingest_override"
+        acc["meta"]["run_key"] = run_key
+    if getattr(args, "search_per_deployment", False):
+        # The one-project-per-deployment price differs from the default method's, so it never replaces that run's
+        # folder, Drive sheets or PDFs.
+        run_key = f"{run_key}_per_deployment"
         acc["meta"]["run_key"] = run_key
     root = Path(args.artifacts_root) if args.artifacts_root else artifacts_root()
     folder = root / run_key

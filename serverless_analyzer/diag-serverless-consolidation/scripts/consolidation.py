@@ -891,7 +891,21 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
     # A region's Search traffic is measured for its deployments together. In the one-project-per-deployment
     # price each deployment's sheet takes its store share of that rate, so say so beside the quote.
     search_allocation = search_inputs.search_allocation(acc)
-    if search_allocation and pricing_model["model"] == "1to1":
+    if search_allocation and pricing_model["model"] == "1to1" and search_allocation["basis"] == "per_deployment":
+        limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
+        if not any(row.get("code") == "search_measured_per_deployment" for row in limits):
+            names = ", ".join(sorted(search_allocation["regions"]))
+            limits.append({
+                "code": "search_measured_per_deployment",
+                "detail": (
+                    f"Search traffic in {names} was read from the proxy logs for each deployment on its own "
+                    "(--search-per-deployment), so a deployment's own price rests on its own measured traffic and no store-share "
+                    "split. The floor and the regional sheets still use the region's combined rate, and the per-deployment peaks "
+                    "do not add up to it."
+                ),
+                "severity": "medium",
+            })
+    elif search_allocation and pricing_model["model"] == "1to1":
         limits = sz.setdefault("diagnostics", {}).setdefault("estimation_limits", [])
         if not any(row.get("code") == "search_allocated_by_store_share" for row in limits):
             names = ", ".join(sorted(search_allocation["regions"]))

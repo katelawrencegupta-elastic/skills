@@ -48,6 +48,9 @@ TEMPLATE_MISMATCH_EXIT = 3
 # daily counters in batches. Each attempt gets this long, and a timeout is retried.
 QUOTE_TELEMETRY_BUDGET_S = 600
 QUOTE_TELEMETRY_ATTEMPTS = 2
+# `--search-per-deployment` reads each Search deployment's own traffic after its region's. A day of one deployment
+# took 5 to 10 s on 10 to 16 December 2026, so a week is well inside this; a heavy one gets the same time a region does.
+PER_DEPLOYMENT_TELEMETRY_BUDGET_S = 300
 # `fetch_with_budget` gives up on a fetch thread this long after the fetch's own deadline. A call in
 # flight at the deadline can run to its socket timeout, so the grace is that timeout plus a margin:
 # the thread then finishes on its own and the regions it read are kept, instead of being abandoned

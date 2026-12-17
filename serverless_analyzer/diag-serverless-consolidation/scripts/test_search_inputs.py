@@ -339,6 +339,77 @@ class SearchAllocationTests(unittest.TestCase):
 
 
 
+class PerDeploymentTrafficTests(unittest.TestCase):
+    """`--search-per-deployment`: a deployment's own traffic instead of its store share of the region's."""
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+
+    @staticmethod
+    def run_by_id(base, key, query):
+        # A is busy, B is quiet, and a read of both is the sum, as the regional read is.
+        day = datetime.fromisoformat(query.split('@timestamp >= "')[1][:10]).replace(tzinfo=timezone.utc)
+        if C in query:
+            return {"columns": [{"name": "hour"}], "values": []}
+        busy = 30.0 if A in query else 0.0
+        quiet = 2.0 if B in query else 0.0
+        cols = [{"name": n} for n in ("hour", "search_requests", "peak_minute_search_qps", "search_latency_p90_ms", "search_latency_p99_ms")]
+        rows = [[(day + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00:00.000Z"), 3600 * (busy + quiet) / 2, busy + quiet, 40.0, 80.0] for h in range(24)]
+        return {"columns": cols, "values": rows}
+
+    def read(self, **kw):
+        return si.regional_workloads(acc(), "https://x", "k", days=2, now=self.now, run=self.run_by_id, workers=1, **kw)
+
+    def test_off_by_default_nothing_is_read_per_deployment(self):
+        wl = self.read()
+        self.assertNotIn("by_deployment", wl["regions"]["us-central1"])
+        import inspect
+        self.assertIs(inspect.signature(si.regional_workloads).parameters["per_deployment"].default, False)
+
+    def test_each_deployment_of_a_shared_region_is_read_on_its_own_id(self):
+        wl = self.read(per_deployment=True)
+        own = wl["regions"]["us-central1"]["by_deployment"]
+        self.assertEqual(set(own), {"s-us-1", "s-us-2"})
+        self.assertGreater(own["s-us-1"]["search"]["nonpeak"]["qps"], own["s-us-2"]["search"]["nonpeak"]["qps"])
+        self.assertNotIn("by_deployment", wl["regions"]["europe-west1"])  # one deployment: the region block is already exact
+        # The regional block is the combined read, as before.
+        self.assertEqual(wl["regions"]["us-central1"]["search"], self.read()["regions"]["us-central1"]["search"])
+
+    def test_a_one_deployment_project_takes_its_own_traffic_with_no_share(self):
+        wl = self.read(per_deployment=True)
+        block, share_of, err = si.project_inputs(wl, "us-central1", 0.6, 1.0, 1.0, names=["s-us-2"])
+        self.assertIsNone(err)
+        self.assertEqual(share_of, 0.6)  # its own store, so the sheet scales nothing
+        self.assertEqual(block["search"], wl["regions"]["us-central1"]["by_deployment"]["s-us-2"]["search"])
+        self.assertNotIn("by_deployment", block)
+
+    def test_a_packed_or_unnamed_project_keeps_the_regional_block_and_store_share(self):
+        wl = self.read(per_deployment=True)
+        for names in (None, [], ["s-us-1", "s-us-2"]):
+            block, share_of, _ = si.project_inputs(wl, "us-central1", 0.6, 1.0, 1.0, names=names)
+            self.assertEqual(share_of, 1.0)
+            self.assertEqual(block["search"], wl["regions"]["us-central1"]["search"])
+
+    def test_a_deployment_whose_read_fails_is_listed_and_keeps_the_store_share(self):
+        def fails_for_b(base, key, query):
+            if B in query and A not in query:
+                raise RuntimeError("proxy logs HTTP 502")
+            return self.run_by_id(base, key, query)
+        wl = si.regional_workloads(acc(), "https://x", "k", days=2, now=self.now, run=fails_for_b, workers=1, per_deployment=True)
+        region = wl["regions"]["us-central1"]
+        self.assertIn("s-us-2", region["by_deployment_errors"])
+        self.assertNotIn("s-us-2", region["by_deployment"])
+        block, share_of, _ = si.project_inputs(wl, "us-central1", 0.4, 1.0, 1.0, names=["s-us-2"])
+        self.assertEqual(share_of, 1.0)
+        self.assertEqual(block["search"], region["search"])
+        self.assertEqual(si.search_allocation({**acc(), "workload": wl})["basis"], "mixed")
+
+    def test_allocation_says_per_deployment_when_every_deployment_was_read(self):
+        wl = self.read(per_deployment=True)
+        out = si.search_allocation({**acc(), "workload": wl})
+        self.assertEqual(out["basis"], "per_deployment")
+        self.assertEqual({d["traffic"] for d in out["regions"]["us-central1"]["deployments"]}, {"measured"})
+        self.assertEqual(si.search_allocation({**acc(), "workload": self.read()})["basis"], "store_share")
+
+
 class ProxyWorkerDefault(unittest.TestCase):
     """A region's days are read one at a time: four at once pushed a heavy region past the 120 s gateway limit."""
 
