@@ -550,6 +550,8 @@ def draft_reasons_of(meta: dict | None, consolidation: dict | None) -> list[str]
         reasons.append("uncommitted changes")
     if meta.get("draft"):
         reasons.append("partial run")
+    if meta.get("ingest_overrides"):
+        reasons.append("ingest override")
     if ((consolidation or {}).get("integrity") or {}).get("passed") is False:
         reasons.append("integrity failed")
     return reasons
@@ -805,6 +807,41 @@ def _written_months(diag: dict, args) -> int | None:
     return written_month(diag.get("meta"))
 
 
+def apply_ingest_overrides(rows: list[dict], overrides: dict[str, float]) -> list[dict]:
+    """Replace the measured bulk GB/day of the named deployments. Returns what changed, for the limit.
+
+    The bundle's mix (logs, metrics, traces) is scaled to the new total so the Observability sheet keeps its
+    split. A bundle with no mix is written as logs. The restart, short-window and fallback flags describe the
+    measured rate, so they are zeroed on an overridden row rather than left beside a figure they do not explain.
+    A name that matches no bundle stops the run and lists the names that do.
+    """
+    wanted = {name.strip().lower(): (name, gb_day) for name, gb_day in overrides.items()}
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        by_name.setdefault(str(row.get("name") or "").lower(), []).append(row)
+    missing = [orig for low, (orig, _gb) in wanted.items() if low not in by_name]
+    if missing:
+        known = ", ".join(sorted({str(r.get("name")) for r in rows if r.get("name")}))
+        raise SystemExit(f"ERROR: --ingest-override names no bundle: {', '.join(missing)}. Bundles: {known}")
+    changed: list[dict] = []
+    for low, (orig, gb_day) in wanted.items():
+        for row in by_name[low]:
+            measured = float(row.get("bulk_gb_day") or 0)
+            mix = row.get("bulk_mix") if isinstance(row.get("bulk_mix"), dict) else {}
+            total = sum(float(v or 0) for v in mix.values())
+            if total > 0:
+                row["bulk_mix"] = {kind: round(float(v or 0) * gb_day / total, 3) for kind, v in mix.items()}
+            else:
+                row["bulk_mix"] = {"logs": round(gb_day, 3), "k8s_logs": 0.0, "metrics": 0.0, "traces": 0.0}
+            row["bulk_gb_day"] = round(gb_day, 3)
+            for flag in ("bulk_restart_gb_day", "bulk_short_window_gb_day", "bulk_fallback_gb_day"):
+                if flag in row:
+                    row[flag] = 0.0
+            row["ingest_override_gb_day"] = round(gb_day, 3)
+            changed.append({"name": row.get("name"), "measured_gb_day": round(measured, 3), "override_gb_day": round(gb_day, 3)})
+    return changed
+
+
 def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args) -> dict | None:
     """Default consolidation: measured ingest and retention from admin-console diagnostics."""
     sz = acc.setdefault("sizing", {})
@@ -923,6 +960,14 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     if not rows:
         sz["diagnostics_status"] = "no diagnostic rows"
         return None
+    overridden = apply_ingest_overrides(rows, getattr(args, "ingest_overrides", None) or {})
+    if overridden:
+        stage(
+            "ingest_override",
+            "bulk ingest was set by hand, not measured, for " + "; ".join(
+                f"{r['name']} {r['measured_gb_day']:g} -> {r['override_gb_day']:g} GB/day" for r in overridden
+            ) + ". This quote is a sensitivity case.",
+        )
     admin_names = None
     try:
         from admin_diags import admin_base, list_deployments
@@ -953,6 +998,8 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     for row in pending:
         note_limit(diag, **row)
     diag["sizing"]["quote_options"] = options
+    if overridden:
+        diag.setdefault("meta", {})["ingest_overrides"] = overridden
     diag.setdefault("meta", {})["method"] = method_stamp(
         args.lookback_days,
         retention_months=_written_months(diag, args),

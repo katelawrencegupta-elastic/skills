@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -256,6 +257,7 @@ def parse_args(argv=None, description: str | None = None):
     ap.add_argument("--date", default=None, help="YYYY-MM-DD for the run key (default today UTC)")
     ap.add_argument("--retention-months", type=float, default=3.0, help="Assumed retention for the K360 backup (stored GB ÷ retention). K360 has no raw ingest total")
     ap.add_argument("--retention-days", type=int, default=None, help="Diagnostic quote only: write this retention instead of the index average. The estimator stores whole months, rounded up.")
+    ap.add_argument("--ingest-override", action="append", default=None, metavar="NAME=GB_DAY", help="Diagnostic quote only: price this deployment at GB_DAY of bulk ingest instead of its measured rate (a sensitivity case, for example when the bundle was taken hours after a restart). Repeat for more deployments. The run is a draft, is keyed apart from the measured run, and says so in limits")
     ap.add_argument("--security-retention-months", type=float, default=None, help="Override for the Security estimator (default = --retention-months)")
     ap.add_argument("--skip-sizing", action="store_true", help="Never run the ECH>50%% estimator step")
     ap.add_argument("--force-sizing", action="store_true", help="Run sizing even if ECH <= 50%%")
@@ -286,10 +288,31 @@ def parse_args(argv=None, description: str | None = None):
         ap.error("--lookback-days must be from 1 to 365")
     if not 0 <= float(args.min_priced_ecu_pct) <= 100:
         ap.error("--min-priced-ecu-pct must be from 0 to 100")
+    args.ingest_overrides = parse_ingest_overrides(args.ingest_override)
     if args.exclude_deployment:
         from exclusions import parse_ids
         args.exclude_ids = parse_ids(args.exclude_deployment)
     return args
+
+
+def parse_ingest_overrides(values) -> dict[str, float]:
+    """`NAME=GB_DAY` flags (repeated, or a comma list) to {name: GB/day}. A bad pair stops the run."""
+    out: dict[str, float] = {}
+    for raw in values or []:
+        for part in str(raw).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            name, sep, value = part.rpartition("=")
+            name = name.strip()
+            try:
+                gb_day = float(value)
+            except ValueError:
+                gb_day = float("nan")
+            if not sep or not name or not math.isfinite(gb_day) or gb_day <= 0:
+                raise SystemExit(f"--ingest-override {part!r} must be NAME=GB_DAY with GB_DAY a number above 0")
+            out[name] = gb_day
+    return out
 
 
 def load_id_to_name(args, env: dict, org: dict, need: list[str] | None = None, names: list[str] | None = None) -> dict[str, str]:
@@ -484,6 +507,10 @@ def prepare_account(args):
     run_key = apply_retention_override(
         acc, run_key, getattr(args, "estimate_months", None), getattr(args, "retention_days", None),
     )
+    if getattr(args, "ingest_overrides", None):
+        # A sensitivity case never shares a run folder, a Drive title or a PDF with the measured run.
+        run_key = f"{run_key}_ingest_override"
+        acc["meta"]["run_key"] = run_key
     root = Path(args.artifacts_root) if args.artifacts_root else artifacts_root()
     folder = root / run_key
     seal_dir(root)

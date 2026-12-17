@@ -1,0 +1,89 @@
+"""--ingest-override: parsing, applying it to bundle rows, and the draft reason. No Google, no sheets."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from skill_paths import find_skill, scripts_dir  # noqa: E402
+
+K360 = scripts_dir(find_skill("k360-account-analysis", HERE))
+sys.path.insert(0, str(K360))
+
+from run_account_analysis import parse_ingest_overrides  # noqa: E402
+from run_consolidation import apply_ingest_overrides, draft_reasons_of  # noqa: E402
+
+
+def _row(name: str, gb_day: float, mix: dict | None = None) -> dict:
+    return {
+        "name": name, "bulk_gb_day": gb_day, "bulk_mix": mix if mix is not None else {"logs": gb_day, "metrics": 0.0},
+        "bulk_restart_gb_day": 170.9, "bulk_short_window_gb_day": 1.0, "bulk_fallback_gb_day": 0.5,
+    }
+
+
+class ParseTests(unittest.TestCase):
+    def test_pairs_and_comma_lists(self):
+        got = parse_ingest_overrides(["a=202.2", "b=75.4,c=1"])
+        self.assertEqual(got, {"a": 202.2, "b": 75.4, "c": 1.0})
+
+    def test_nothing_given(self):
+        self.assertEqual(parse_ingest_overrides(None), {})
+
+    def test_bad_pairs_stop_the_run(self):
+        for bad in ("a", "=5", "a=", "a=x", "a=0", "a=-3", "a=nan", "a=inf"):
+            with self.assertRaises(SystemExit, msg=bad):
+                parse_ingest_overrides([bad])
+
+    def test_a_name_may_hold_an_equals_sign_before_the_last(self):
+        self.assertEqual(parse_ingest_overrides(["x=y=4"]), {"x=y": 4.0})
+
+
+class ApplyTests(unittest.TestCase):
+    def test_rate_mix_and_flags(self):
+        rows = [_row("prod", 31.195, {"logs": 30.0, "metrics": 1.195}), _row("other", 5.0)]
+        changed = apply_ingest_overrides(rows, {"prod": 202.162})
+        self.assertEqual(rows[0]["bulk_gb_day"], 202.162)
+        self.assertAlmostEqual(sum(rows[0]["bulk_mix"].values()), 202.162, places=2)
+        self.assertGreater(rows[0]["bulk_mix"]["logs"], rows[0]["bulk_mix"]["metrics"])
+        for flag in ("bulk_restart_gb_day", "bulk_short_window_gb_day", "bulk_fallback_gb_day"):
+            self.assertEqual(rows[0][flag], 0.0)
+        self.assertEqual(rows[0]["ingest_override_gb_day"], 202.162)
+        self.assertEqual(rows[1]["bulk_gb_day"], 5.0)
+        self.assertNotIn("ingest_override_gb_day", rows[1])
+        self.assertEqual(changed, [{"name": "prod", "measured_gb_day": 31.195, "override_gb_day": 202.162}])
+
+    def test_no_mix_is_written_as_logs(self):
+        rows = [{"name": "prod", "bulk_gb_day": 0.0, "bulk_mix": {}}]
+        apply_ingest_overrides(rows, {"prod": 10.0})
+        self.assertEqual(rows[0]["bulk_mix"]["logs"], 10.0)
+
+    def test_name_match_ignores_case(self):
+        rows = [_row("Prod", 1.0)]
+        apply_ingest_overrides(rows, {"prod": 2.0})
+        self.assertEqual(rows[0]["bulk_gb_day"], 2.0)
+
+    def test_unknown_name_stops_and_lists_bundles(self):
+        with self.assertRaises(SystemExit) as ctx:
+            apply_ingest_overrides([_row("prod", 1.0)], {"nope": 2.0})
+        self.assertIn("nope", str(ctx.exception))
+        self.assertIn("prod", str(ctx.exception))
+
+    def test_no_overrides_changes_nothing(self):
+        rows = [_row("prod", 1.0)]
+        self.assertEqual(apply_ingest_overrides(rows, {}), [])
+        self.assertEqual(rows[0]["bulk_gb_day"], 1.0)
+
+
+class DraftTests(unittest.TestCase):
+    def test_override_makes_a_draft(self):
+        reasons = draft_reasons_of({"ingest_overrides": [{"name": "prod"}]}, {"integrity": {"passed": True}})
+        self.assertEqual(reasons, ["ingest override"])
+
+    def test_measured_run_is_not_a_draft(self):
+        self.assertEqual(draft_reasons_of({}, {"integrity": {"passed": True}}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
