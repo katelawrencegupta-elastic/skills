@@ -129,5 +129,43 @@ class CarryTests(unittest.TestCase):
         self.assertTrue(bar.get("gap"))
 
 
+class RemainingFixesTests(unittest.TestCase):
+    def test_an_override_naming_a_deployment_twice_or_one_with_two_bundles_stops_the_run(self):
+        rows = [_row("a", 10.0), _row("b", 5.0), _row("b", 6.0)]
+        with self.assertRaises(SystemExit):
+            apply_ingest_overrides(rows, {"b": 100.0})          # two bundles share the name
+        with self.assertRaises(SystemExit):
+            apply_ingest_overrides([_row("a", 10.0)], {"a": 1.0, "A": 2.0})   # the same name in two cases
+
+    def test_the_nearest_region_switch_rides_on_the_estimator_steps(self):
+        import inspect, run_consolidation
+        source = inspect.getsource(run_consolidation.main)
+        self.assertIn('extra.append("--allow-nearest-region")', source)
+
+    def test_an_unpriced_project_is_not_shown_as_free_per_cluster(self):
+        from consolidation_scope import per_cluster_plan
+        sols = [{"name": n, "solution": "observability", "daily_raw_gb": 10.0, "gb": 100.0, "ingest_source": "diagnostics"} for n in "ab"]
+        sz = {"deployment_plan": {"bars": [{"label": "Ceiling", "projects": 2, "monthly": 50.0, "groups": [
+            {"names": ["a"], "monthly": 50.0}, {"names": ["b"], "monthly": None, "unpriced_reason": "sheet error"}]}]}}
+        out = per_cluster_plan(sz, {"solutions": {"by_deployment": sols}}, None)
+        steps = {r["name"]: r["steps"][0] for r in out["rows"]}
+        self.assertEqual(steps["a"]["monthly"], 50.0)
+        self.assertIsNone(steps["b"]["monthly"])
+        self.assertTrue(steps["b"]["unpriced"])
+        self.assertEqual(out["unallocated"], [0.0])
+
+    def test_proxy_days_and_retention_days_are_validated(self):
+        import inspect, run_consolidation
+        source = inspect.getsource(run_consolidation.main)
+        self.assertIn("--proxy-days must be from 1 to 90", source)
+        self.assertIn('getattr(args, "retention_days", None) is not None', source)
+
+    def test_the_proxy_query_keeps_requests_with_no_user_agent(self):
+        import proxy_logs
+        from datetime import datetime, timezone
+        query = proxy_logs.hourly_query(["0123456789abcdef0123456789abcdef"], datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertIn("user_agent IS NULL OR NOT", query)
+
+
 if __name__ == "__main__":
     unittest.main()

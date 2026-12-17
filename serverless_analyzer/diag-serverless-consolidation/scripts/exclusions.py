@@ -109,12 +109,16 @@ def apply_exclusions(acc: dict, org: dict, excluded: list[dict]) -> dict:
             if month in month_removed:
                 month_removed[month] += float(value or 0)
     if daily_exact:
-        month_removed = {month: 0.0 for month in months}
+        # The daily series is exact for a month it covers from the first day. A month it starts part way through, or
+        # one before its window, keeps the removal read from the monthly series.
+        whole = {day[:7] for day in daily_labels if day[8:10] == "01"}
+        from_daily = {month: 0.0 for month in months}
         for name in names:
             values = daily_by_deployment.get(name) or [0.0] * len(daily_labels)
             for day, value in zip(daily_labels, values):
-                if day[:7] in month_removed:
-                    month_removed[day[:7]] += float(value or 0)
+                if day[:7] in from_daily:
+                    from_daily[day[:7]] += float(value or 0)
+        month_removed = {month: (from_daily[month] if month in whole else month_removed[month]) for month in months}
     new_totals = [round(max(0.0, t - month_removed.get(m, 0.0)), 2) for m, t in zip(months, old_totals)]
     removed_ecu = round(sum(old_totals) - sum(new_totals), 2)
     if new_totals:

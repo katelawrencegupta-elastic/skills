@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import socket
 import sys
@@ -140,7 +141,7 @@ def hourly_query(deployment_ids: list[str], start_at: datetime, end_at: datetime
 | WHERE @timestamp >= "{start}" AND @timestamp < "{end}"
  AND handling_deployment IN ({_in_list(deployment_ids)})
  AND request_source == "external"
- AND NOT ({blocked})
+ AND (user_agent IS NULL OR NOT ({blocked}))
 | EVAL
  minute = DATE_TRUNC(1 minute, @timestamp),
  hour = DATE_TRUNC(1 hour, @timestamp),
@@ -306,6 +307,7 @@ def _cache_save(path: Path, rows: list[dict]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps([{**row, "hour": row["hour"].isoformat()} for row in rows]))
+        os.chmod(tmp, 0o600)
         tmp.replace(path)
     except OSError:
         pass  # a cache that cannot be written costs a re-read, not the run

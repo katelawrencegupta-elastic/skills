@@ -252,7 +252,7 @@ def scale_search_workload(workload: dict, share: float) -> dict:
     for band in ("peak", "nonpeak"):
         band_row = dict(search.get(band) or {})
         if band_row.get("qps") is not None:
-            band_row["qps"] = round(float(band_row["qps"]) * factor, 4)
+            band_row["qps"] = round(float(band_row["qps"]) * factor, 10)
         if band_row:
             search[band] = band_row
     if search:

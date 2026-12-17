@@ -779,6 +779,7 @@ def per_cluster_plan(sz: dict, acc: dict, infra: dict | None) -> dict | None:
             # project is shared by stored GB. Observability and Security are shared by bulk GB/day.
             is_search = all(((by_name.get(n) or {}).get("solution") or "search") == "search" for n in names)
             weight = store if is_search else bulk
+            unpriced = g.get("monthly") is None
             money = float(g.get("monthly") or 0)
             # A cluster that was measured and has nothing to price is not sized. One with no bundle is
             # flagged missing. Money a project carries for clusters that are not sized stays
@@ -804,9 +805,13 @@ def per_cluster_plan(sz: dict, acc: dict, infra: dict | None) -> dict | None:
                 if status != "sized":
                     row["steps"][si] = {"monthly": None, "project_monthly": round(money, 2), "pack": len(names)}
                     continue
+                if unpriced:
+                    # The project has no price, so its clusters have none. Showing $0 reads as free.
+                    row["steps"][si] = {"monthly": None, "project_monthly": None, "pack": len(names), "unpriced": True}
+                    continue
                 share = weight[n] / sized_weight if sized_weight > 0 else 1.0 / len(sized)
                 row["steps"][si] = {"monthly": round(money * share, 2), "project_monthly": round(money, 2), "pack": len(names)}
-            if not sized:
+            if not sized and not unpriced:
                 unallocated[si] = round(unallocated[si] + money, 2)
     out_rows = sorted(rows.values(), key=lambda r: (r.get("status") != "sized", -float((r["steps"][0] or {}).get("monthly") or 0)))
     if len(out_rows) < 2:

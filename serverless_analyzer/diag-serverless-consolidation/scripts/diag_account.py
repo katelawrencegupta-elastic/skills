@@ -210,7 +210,9 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
     retention_note = clamped_notes.append if retention_applies(ech) else (lambda _message: None)
     totals = (out.get("solutions") or {}).get("totals") or {}
     explicit_days = (out.get("meta") or {}).get("retention_days")
-    index_months = None if explicit_days else index_retention_months(ech)
+    # Only an Observability or Security sheet reads the month, so a Search deployment's ILM ages do not set it.
+    ret_rows = [d for d in ech if (d.get("solution") or "search") != "search"]
+    index_months = None if explicit_days else index_retention_months(ret_rows)
     fallback_months = None
     if explicit_days:
         out.setdefault("meta", {})["retention_month_basis"] = "retention_days"
@@ -221,14 +223,14 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
         # ascertained at all there is no month: none is invented, `estimate_months` is None, and an
         # Observability or Security sheet with bulk is not filled.
         fallback_months, basis = written_retention_months(
-            [{"retention_days": d.get("retention_days"), "daily_raw_gb": d.get("daily_raw_gb")} for d in ech]
+            [{"retention_days": d.get("retention_days"), "daily_raw_gb": d.get("daily_raw_gb")} for d in ret_rows]
         )
         meta = out.setdefault("meta", {})
         meta["estimate_months"] = fallback_months
         meta["retention_month_basis"] = basis
     if index_months is not None:
-        count = sum(int(d.get("retention_index_count") or 0) for d in ech)
-        days, weighting, legacy = index_retention_basis(ech)
+        count = sum(int(d.get("retention_index_count") or 0) for d in ret_rows)
+        days, weighting, legacy = index_retention_basis(ret_rows)
         days = days or 0.0
         meta = out.setdefault("meta", {})
         meta["estimate_months"] = index_months

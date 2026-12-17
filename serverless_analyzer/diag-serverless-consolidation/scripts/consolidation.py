@@ -984,6 +984,14 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         savings["serverless_mo"] if savings.get("serverless_mo") is not None else svls_total_mo,
         ech_comparison_available, fixed_mo=ml_eis_mo or 0.0, basis=pricing_model.get("model"),
     )
+    # These rows scale the quote-window average. When the cover compares a month instead, say so on every row, so
+    # the two "ECH today" figures are not read as one.
+    ech_peak = savings.get("ech_peak") if isinstance(savings.get("ech_peak"), dict) else None
+    for fleet_row in fleet_rows:
+        fleet_row["ech_basis"] = (
+            f"quote-window average; the cover compares {ech_peak['month']} at ${float(ech_peak['cost']):,.0f}/mo" if ech_peak
+            else "quote-window average"
+        )
 
     # ---- architecture: one serverless project per solution per region
     priced = {}
@@ -1059,6 +1067,8 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "basis": {
             "ech_monthly_ecu": round(ech_mo, 2),
             "ech_window_ecu": round(ech_window_mo, 2),
+            # What the cover compares: the latest complete month under --ech-scope priced, else the window average.
+            "ech_comparison_mo": savings.get("ech_list_mo"),
             "lookback_days": lookback_days,
             "quote_lookback_days": int(e["quote_lookback_days"]) if e.get("quote_lookback_days") else None,
             "stored_gb": round(stored_gb, 1),

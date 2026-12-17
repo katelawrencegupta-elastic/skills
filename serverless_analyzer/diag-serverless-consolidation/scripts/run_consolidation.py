@@ -292,6 +292,9 @@ def preflight(args, *, network: bool = True) -> list[dict]:
                 ) if not any(env.get(alt) for alt in alts)
             ]
             row(".env", not missing, f"missing {', '.join(missing)}" if missing else f"{env_path} has the keys a run needs")
+            # Search is quoted from the service proxy request logs, so a run with Search needs them too.
+            absent = [name for name in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY") if not env.get(name)]
+            row("Proxy logs", not absent, f"missing {', '.join(absent)}: Search is left unquoted without them" if absent else "PROXY_LOGS_URL and PROXY_LOGS_API_KEY are set")
 
     py = _sheets_py()
     row("Sheets venv", py.is_file(), str(py) if py.is_file() else f"missing at {py} — no estimator copy can be filled (references/setup.md)")
@@ -819,6 +822,8 @@ def apply_ingest_overrides(rows: list[dict], overrides: dict[str, float]) -> lis
     A name that matches no bundle stops the run and lists the names that do.
     """
     wanted = {name.strip().lower(): (name, gb_day) for name, gb_day in overrides.items()}
+    if len(wanted) != len(overrides):
+        raise SystemExit("ERROR: --ingest-override names the same deployment more than once (names match without regard to case).")
     by_name: dict[str, list[dict]] = {}
     for row in rows:
         by_name.setdefault(str(row.get("name") or "").lower(), []).append(row)
@@ -826,6 +831,9 @@ def apply_ingest_overrides(rows: list[dict], overrides: dict[str, float]) -> lis
     if missing:
         known = ", ".join(sorted({str(r.get("name")) for r in rows if r.get("name")}))
         raise SystemExit(f"ERROR: --ingest-override names no bundle: {', '.join(missing)}. Bundles: {known}")
+    shared = [orig for low, (orig, _gb) in wanted.items() if len(by_name[low]) > 1]
+    if shared:
+        raise SystemExit(f"ERROR: --ingest-override {', '.join(shared)} names more than one bundle, and each would take the full GB/day. Name a deployment with one bundle.")
     changed: list[dict] = []
     for low, (orig, gb_day) in wanted.items():
         for row in by_name[low]:
@@ -1038,7 +1046,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         deployments_to_read = sum(len(r.get("deps") or {}) for r in region_rows.values() if len(r.get("deps") or {}) >= 2) if per_deployment else 0
         fetched = fetch_proxy_workloads(
             lambda deadline: search_inputs.regional_workloads(
-                diag, base, key, days=int(getattr(args, "proxy_days", 7) or 7), deadline=deadline,
+                diag, base, key, days=int(getattr(args, "proxy_days", 7)), deadline=deadline,
                 region_budget_s=QUOTE_TELEMETRY_BUDGET_S,
                 cache_dir=folder.parent / ".proxy_cache", use_cache=not args.fresh,
                 per_deployment=per_deployment, deployment_budget_s=PER_DEPLOYMENT_TELEMETRY_BUDGET_S,
@@ -1093,6 +1101,8 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     if getattr(args, "support", None):
         # Every size_serverless step reuses `extra`, so the tier is written to each estimator copy.
         extra += ["--support", str(args.support)]
+    if getattr(args, "allow_nearest_region", False):
+        extra.append("--allow-nearest-region")
     if py.is_file():
         cmd = [str(py), str(HERE / "size_serverless.py"), "--account-json", str(diag_path), *extra]
         if args.xlsx:
@@ -1174,7 +1184,10 @@ def main() -> None:
     args = parse_args(description=__doc__)
     from diag_inputs import whole_months
     from constants import DAYS_PER_MONTH
-    if getattr(args, "retention_days", None):
+    proxy_days = getattr(args, "proxy_days", None)
+    if proxy_days is not None and not 1 <= int(proxy_days) <= 90:
+        raise SystemExit("--proxy-days must be from 1 to 90")
+    if getattr(args, "retention_days", None) is not None:
         if not 1 <= int(args.retention_days) <= 1095:
             raise SystemExit("--retention-days must be from 1 to 1095")
         args.estimate_months = whole_months(int(args.retention_days) / DAYS_PER_MONTH)
@@ -1252,6 +1265,11 @@ def main() -> None:
         apply_quote_lookback(acc, args.lookback_days)
         backup = diag_acc is not None
         extra = ["--name-suffix", "from_k360", "--sizing-json", "sizing_from_k360.json"] if backup else []
+        # The backup is compared with the diagnostic quote, so it carries the same support tier and region switch.
+        if getattr(args, "support", None):
+            extra += ["--support", str(args.support)]
+        if getattr(args, "allow_nearest_region", False):
+            extra.append("--allow-nearest-region")
         sizing_ran = False
         py = _sheets_py()
         if not py.is_file():
@@ -1332,6 +1350,9 @@ def main() -> None:
             (acc.get("consolidation") or {}).setdefault("notes", []).insert(0, note)
         k360_for_pdf = copy.deepcopy(acc)
 
+    if diag_acc is not None and (diag_acc.get("consolidation") or {}).get("error"):
+        warn(acc, "consolidation_failed", f"the diagnostic consolidation was not built ({diag_acc['consolidation']['error']}), so this run has no consolidation quote. The account report is all it carries.")
+        acc.setdefault("meta", {})["draft"] = True
     if diag_acc is not None and not (diag_acc.get("consolidation") or {}).get("error"):
         dsz = diag_acc.get("sizing") or {}
         sz = acc.setdefault("sizing", {})
@@ -1390,6 +1411,9 @@ def main() -> None:
             else:
                 jobs = quote_pdf_jobs(acc, None, [])
             acc["exports"] = export_documents(jobs, folder)
+            for kind, e in acc["exports"].items():
+                if isinstance(e, dict) and e.get("error") and not e.get("pdf"):
+                    warn(acc, "pdf_export_failed", f"the {kind} PDF was not written ({e['error']}). Any PDF of that name on disk or in Drive is from an earlier run.", "medium")
             for kind, e in acc["exports"].items():
                 if isinstance(e, dict) and e.get("pdf"):
                     print(f"{kind} PDF → {e['pdf']}", flush=True)
