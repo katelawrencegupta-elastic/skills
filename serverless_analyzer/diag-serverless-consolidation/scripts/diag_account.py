@@ -26,7 +26,7 @@ from pathlib import Path
 
 from diag_inputs import index_retention_basis, index_retention_months, retention_applies, whole_months, written_month, written_retention_months
 
-from constants import DAYS_PER_MONTH, RETENTION_UNAGED_MAX_SHARE
+from constants import DAYS_PER_MONTH, RETENTION_SKEW_MIN_MONTHS, RETENTION_SKEW_MIN_RATIO, RETENTION_UNAGED_MAX_SHARE
 from serverless_regions import is_us_region, serverless_supports, us_alternative
 
 
@@ -85,6 +85,39 @@ def repeated_names(names) -> list[str]:
             seen.setdefault(_norm(name), []).append(str(name))
     return sorted({group[0] for group in seen.values() if len(group) > 1})
 
+
+
+def retention_skew(rows: list[dict], store_days: float | None) -> dict | None:
+    """The store-weighted age against the age weighted by each Observability or Security deployment's bulk.
+
+    Ingest x months is what the estimator prices, so the ingest-weighted age is the month that fits it, and the
+    store-weighted age is never below it. A small long-retention deployment beside a large short-retention one
+    pulls the written month well above it. Returns the two ages and months when the gap passes the thresholds,
+    else None. Only the spread across deployments shows: each row carries one store-weighted age, so skew among
+    one deployment's own indexes is out of sight.
+    """
+    if not store_days or store_days <= 0:
+        return None
+    weight = weighted = 0.0
+    for row in rows:
+        if str(row.get("solution") or "search") == "search":
+            continue
+        days = _measured_days(row.get("retention_days"))
+        try:
+            rate = abs(float(row.get("daily_raw_gb") or 0))
+        except (TypeError, ValueError):
+            rate = 0.0
+        if days is None or rate <= 0:
+            continue
+        weight += rate
+        weighted += rate * days
+    if weight <= 0:
+        return None
+    bulk_days = weighted / weight
+    store_months, bulk_months = whole_months(store_days / DAYS_PER_MONTH), whole_months(bulk_days / DAYS_PER_MONTH)
+    if store_months - bulk_months < RETENTION_SKEW_MIN_MONTHS or store_days < RETENTION_SKEW_MIN_RATIO * bulk_days:
+        return None
+    return {"store_days": round(store_days, 1), "bulk_days": round(bulk_days, 1), "store_months": store_months, "bulk_months": bulk_months}
 
 
 def _measured_days(value) -> float | None:
@@ -808,6 +841,21 @@ def apply_diagnostics(
                 "count as much as a large long-lived one."
             ),
             "severity": "medium",
+        })
+    skew = (
+        retention_skew(ech_deployments, meta_out.get("retention_index_days"))
+        if retention_ok and meta_out.get("retention_month_basis") == "index_average" else None
+    )
+    if skew:
+        limitations.append({
+            "code": "retention_skew", "severity": "medium", **skew,
+            "detail": (
+                f"The written retention month is {skew['store_months']} (store-weighted age {skew['store_days']} days), but "
+                f"weighted by each deployment's bulk the age is {skew['bulk_days']} days ({skew['bulk_months']} months). "
+                "The estimator prices ingest x months, so a small long-retention deployment beside a large short-retention "
+                "one raises retained data, and the Observability and Security price, above what the ingest implies. "
+                "Treat the price as a ceiling on retention. --retention-days names a month when the customer's is known."
+            ),
         })
     coverage["source_precedence"] = source_precedence
     coverage["estimation_limits"] = limitations

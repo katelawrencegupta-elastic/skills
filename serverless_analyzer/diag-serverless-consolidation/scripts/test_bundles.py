@@ -1491,6 +1491,26 @@ class FixesFromReviewTests(unittest.TestCase):
         self.assertEqual(workload_share(0, 0), 1.0)
         self.assertEqual(workload_share(50, 100), 0.5)
 
+    def test_retention_skew_warns_when_a_small_long_deployment_lifts_the_month(self):
+        from diag_account import retention_skew
+        rows = [
+            {"solution": "observability", "daily_raw_gb": 100.0, "retention_days": 7.0},
+            {"solution": "observability", "daily_raw_gb": 1.0, "retention_days": 365.0},
+            {"solution": "search", "daily_raw_gb": 50.0, "retention_days": 900.0},   # Search does not weigh in
+        ]
+        got = retention_skew(rows, 132.0)    # the store-weighted age of those two deployments
+        self.assertEqual(got["bulk_months"], 1)
+        self.assertEqual(got["store_months"], 5)
+        self.assertEqual(got["bulk_days"], 10.5)
+
+    def test_retention_skew_is_quiet_when_the_weightings_agree_or_nothing_is_measured(self):
+        from diag_account import retention_skew
+        same = [{"solution": "observability", "daily_raw_gb": 10.0, "retention_days": 90.0},
+                {"solution": "observability", "daily_raw_gb": 10.0, "retention_days": 100.0}]
+        self.assertIsNone(retention_skew(same, 95.0))
+        self.assertIsNone(retention_skew(same, None))
+        self.assertIsNone(retention_skew([{"solution": "observability", "daily_raw_gb": 0, "retention_days": 9}], 300.0))
+        self.assertIsNone(retention_skew([{"solution": "search", "daily_raw_gb": 5, "retention_days": 9}], 300.0))
 
 if __name__ == "__main__":
     unittest.main()

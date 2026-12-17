@@ -29,6 +29,12 @@ BILLING_WINDOW_MIN_SHARE = 0.5
 # month: it is left out, never given a default age. One unconfigured index does not make a
 # configured fleet unmeasured.
 RETENTION_UNAGED_MAX_SHARE = 0.10
+# The written retention month is store-weighted, and ingest x months prices the retained data, so a small
+# long-retention index beside a large short-retention one pulls the month above the ingest-weighted age.
+# The quote warns when the store-weighted age is this many months and this multiple above the age weighted by
+# each deployment's bulk. The weighting across deployments is all the bundle rows can show.
+RETENTION_SKEW_MIN_MONTHS = 2
+RETENTION_SKEW_MIN_RATIO = 1.5
 # The Serverless regions table in serverless_regions.py is read by hand from a page that says more regions will
 # follow. Past this many days it is called stale where it matters: when it moved a deployment or left one on ECH.
 REGION_TABLE_STALE_DAYS = 30
