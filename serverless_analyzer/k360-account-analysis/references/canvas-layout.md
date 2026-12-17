@@ -40,7 +40,7 @@ The report opens with the quote warnings. The cover starts the next page and is 
 
 ### Appendix document
 
-`serverless_consolidation_analysis_appendix` is a separate document in the run folder. The consolidation PDF does not repeat it.
+`<run key>_serverless_consolidation_analysis_appendix` is a separate document in the run folder, named for its run so a later or sensitivity run never replaces it on Drive. The consolidation PDF does not repeat it.
 
 1. **Appendix A** — the data used and how the headline is calculated, the deployment consolidation analysis across metered ingest rates, the monthly search-power estimate when Search was estimated, and the quote integrity score.
 2. **Appendix B** — starts on its own page. Each calculated value with its formula, the inputs used and the result already on the consolidation PDF: quote window, bulk and retention, Search workload, raw bulk ingest, metered ingest rate, deployment count, fleet scales and quote integrity. A row is omitted when that value was not calculated.

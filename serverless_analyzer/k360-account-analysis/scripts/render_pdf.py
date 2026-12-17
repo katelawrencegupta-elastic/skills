@@ -38,7 +38,7 @@ PALETTE = ["#0B64DD", "#00BFB3", "#F04E98", "#153385", "#F5A700", "#BD271E", "#6
 TONE = {"high": "#BD271E", "medium": "#8A6100", "low": "#0B64DD", "danger": "#BD271E", "warning": "#8A6100", "info": "#0B64DD", "success": "#007A73", "neutral": "#69707D"}
 
 ACCOUNT_SUFFIX = "Account_analysis"
-APPENDIX_STEM = "serverless_consolidation_analysis_appendix"
+APPENDIX_SUFFIX = "serverless_consolidation_analysis_appendix"
 CONSOLIDATION_SUFFIX = "Serverless_consolidation_bulk_savings"
 DIAGNOSTICS_SUFFIX = "Serverless_consolidation_from_diagnostics"
 K360_BACKUP_SUFFIX = "Serverless_consolidation_from_k360"
@@ -212,6 +212,19 @@ def _delta_pct(value) -> str:
 
 def _delta_tone(cost) -> str:
     return "danger" if _increase(cost) else "success"
+
+
+def run_is_draft(acc: dict) -> bool:
+    """Whether a run is not verified: a dirty tree, a partial run, an ingest override, or a failed integrity check.
+
+    Every PDF of the run takes the same answer, so the watermark cannot be on one document and missing from the next.
+    """
+    m = acc.get("meta") or {}
+    integrity = (acc.get("consolidation") or {}).get("integrity") or {}
+    return bool(
+        (m.get("method") or {}).get("uncommitted_changes") or m.get("draft") or m.get("ingest_overrides")
+        or integrity.get("passed") is False
+    )
 
 
 def _method_bit(meta: dict) -> str:
@@ -1706,7 +1719,7 @@ def render_account_html(acc: dict) -> str:
     B.append(section("Current state analysis and recommendations", rec_body, new_page=True))
     if not consolidation_report_exists(acc):
         B.extend(cost_sizing_sections(acc))
-    return page(f"{m.get('customer')} — K360 account analysis", "".join(B))
+    return page(f"{m.get('customer')} — K360 account analysis", "".join(B), draft=run_is_draft(acc))
 
 
 def _p(text: str) -> str:
@@ -5484,7 +5497,7 @@ def render_consolidation_html(acc: dict) -> str:
     pricing_src = re.sub(r"\s*parent \S+ \([^)]*\)", "", str(svl.get("pricing_source") or "")).strip(" ·")
     B.append(section("Reconciliation and what to confirm before quoting", recon + f"<div class='foot'>Source: {foot_src}{(' · ' + esc(pricing_src)) if pricing_src else ''} · generated {esc(m.get('generated_at'))}{_method_bit(m)} · only estimator read-backs are quotable $</div>", new_page=True))
     # A quote that fails its own integrity checks is not verified, so it is stamped like a dirty tree is.
-    draft = bool(((m.get("method") or {}).get("uncommitted_changes")) or m.get("draft") or m.get("ingest_overrides") or integrity_failed)
+    draft = run_is_draft(acc) or integrity_failed
     title = f"{m.get('customer')} — serverless consolidation estimate" if hide_saving_words else f"{m.get('customer')} — serverless consolidation savings"
     return page(title, "".join(B), kind="consolidation", draft=draft)
 
@@ -5503,6 +5516,7 @@ def render_appendix_html(acc: dict) -> str:
         f"{m.get('customer')} — serverless consolidation analysis appendix",
         body,
         kind="consolidation",
+        draft=run_is_draft(acc),
     )
 
 
@@ -5569,7 +5583,7 @@ def export_documents(docs: list[tuple[dict, str]], folder: Path, *, skip_pdf: bo
         if kind == "account":
             stem = f"{key}_{ACCOUNT_SUFFIX}"
         elif kind == "appendix":
-            stem = APPENDIX_STEM
+            stem = f"{key}_{APPENDIX_SUFFIX}"
         else:
             stem = consolidation_pdf_stem(key, kind)
         html_path = folder / f"{stem}.html"

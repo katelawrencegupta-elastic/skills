@@ -1149,6 +1149,9 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
                 raise SystemExit(2) from e
             warn(diag, "regional_sizing_failed", f"per-region sizing failed ({e}), so each region is a stored-GB share of one fleet read-back instead of its own. The document is a draft.")
             diag.setdefault("meta", {})["draft"] = True
+            # The deployment-plan step below reads the account back from disk, so the limit and the draft flag
+            # have to be on disk first or that reload drops them.
+            seal_text(diag_path, json.dumps(diag, indent=2))
     if sizing_ran and py.is_file() and not (diag.get("consolidation") or {}).get("error"):
         if not args.skip_deployment_plan:
             plan_cmd = [str(py), str(HERE / "size_serverless.py"), "--account-json", str(diag_path), "--deployment-plan", *extra]

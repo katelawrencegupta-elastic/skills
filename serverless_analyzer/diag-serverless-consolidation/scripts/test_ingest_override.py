@@ -101,10 +101,32 @@ class CarryTests(unittest.TestCase):
     def test_a_partial_run_is_a_draft_reason(self):
         self.assertEqual(draft_reasons_of({"draft": True}, {"integrity": {"passed": True}}), ["partial run"])
 
-    def test_the_pdf_stamps_an_ingest_override_draft(self):
-        render = (K360 / "render_pdf.py").read_text()
-        self.assertIn('m.get("ingest_overrides")', render)
-        self.assertIn('(meta or {}).get("ingest_overrides")', render)
+    def test_every_pdf_of_a_draft_run_takes_the_same_stamp(self):
+        import render_pdf
+        clean = {"meta": {}, "consolidation": {"integrity": {"passed": True}}}
+        self.assertFalse(render_pdf.run_is_draft(clean))
+        for meta, cons in (
+            ({"ingest_overrides": [{"name": "prod"}]}, {}),
+            ({"draft": True}, {}),
+            ({"method": {"uncommitted_changes": True}}, {}),
+            ({}, {"integrity": {"passed": False}}),
+        ):
+            acc = {"meta": meta, "consolidation": cons}
+            self.assertTrue(render_pdf.run_is_draft(acc), meta or cons)
+            self.assertIn("class='consolidation draft'", render_pdf.render_appendix_html(acc))
+
+    def test_an_appendix_is_named_for_its_run(self):
+        import render_pdf
+        self.assertFalse(hasattr(render_pdf, "APPENDIX_STEM"))
+        self.assertEqual(render_pdf.APPENDIX_SUFFIX, "serverless_consolidation_analysis_appendix")
+        self.assertIn('f"{key}_{render_pdf.APPENDIX_SUFFIX}"'.replace("render_pdf.", ""), (K360 / "render_pdf.py").read_text())
+
+    def test_a_regional_sizing_failure_is_on_disk_before_the_plan_step_reloads(self):
+        import inspect, run_consolidation
+        source = inspect.getsource(run_consolidation._diagnostics_document)
+        failed = source.index('warn(diag, "regional_sizing_failed"')
+        reload_at = source.index('diag = json.loads(diag_path.read_text())', failed)
+        self.assertIn("seal_text(diag_path", source[failed:reload_at])
 
     def test_a_search_group_that_failed_is_a_gap_and_takes_no_eis(self):
         from consolidation_regional import _sync_plan_to_quote
