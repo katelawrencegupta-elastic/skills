@@ -50,7 +50,11 @@ def classify_groups(bar: dict) -> dict:
             (priced if group.get("solution") else failed).append(group)
         elif group.get("left_out_of_quote"):
             left_out.append(group)
-        elif (_num(group.get("bulk_gb_day")) or 0) <= 0 and str(group.get("unpriced_reason") or _NOTHING_TO_PRICE) == _NOTHING_TO_PRICE:
+        elif (
+            (_num(group.get("bulk_gb_day")) or 0) <= 0 and str(group.get("unpriced_reason") or _NOTHING_TO_PRICE) == _NOTHING_TO_PRICE
+            # A Search project is priced on its store, not its bulk, so no bulk never means nothing to price.
+            and group.get("solution") != "search"
+        ):
             nothing.append(group)
         else:
             failed.append(group)

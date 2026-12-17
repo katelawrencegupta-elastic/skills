@@ -268,7 +268,7 @@ def _replicate_by_region(acc: dict, by_solution: dict, groups: list[dict], notes
                 region_daily = 0.0
             # The regional sizing step writes no sheet for a region with nothing to price, so the region has no read-back
             # to wait for. Counting it as "missing" pushed the whole solution off per-region pricing onto a store split.
-            if sol in ("security", "observability") and region_daily <= 0:
+            if (sol == "security" or (sol == "observability" and g.get("has_daily"))) and region_daily <= 0:
                 continue
             if sol == "search" and g["stored_gb"] <= 0:
                 continue

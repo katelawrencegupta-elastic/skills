@@ -296,6 +296,42 @@ def parse_args(argv=None, description: str | None = None):
     return args
 
 
+def price_flag_suffix(args) -> str:
+    """Run-key suffix for the flags that change the quote or its verdict, in a fixed order.
+
+    A rerun with one of them never reuses the default run's folder, Drive sheets or PDFs, so a draft or
+    different-window quote cannot replace the verified one under the same title. A flag at its default adds nothing.
+    """
+    def get(name, default=None):
+        return getattr(args, name, default)
+
+    parts: list[str] = []
+    support = str(get("support") or "").strip().lower()
+    if support and support not in ("enterprise", "premium"):      # Enterprise is the default and Premium is the same
+        parts.append(f"support{support}")
+    if get("lookback_days", 90) != 90:
+        parts.append(f"lookback{int(get('lookback_days'))}")
+    if get("ech_scope", "priced") != "priced":
+        parts.append(f"scope{get('ech_scope')}")
+    if get("proxy_days", 7) != 7:
+        parts.append(f"proxy{int(get('proxy_days'))}")
+    if get("unmeasured", "exclude") != "exclude":
+        parts.append(f"unmeasured{get('unmeasured')}")
+    if get("min_priced_ecu_pct", 90.0) != 90.0:
+        parts.append(f"minpriced{get('min_priced_ecu_pct'):g}")
+    for flag, tag in (
+        ("search_notebook", "notebook"), ("allow_nearest_region", "nearest"), ("skip_deployment_plan", "noplan"),
+        ("keep_serverless_spend", "keepspend"), ("allow_dirty", "dirty"), ("allow_partial", "partial"),
+        ("allow_missing_diags", "missingdiags"),
+    ):
+        if get(flag, False):
+            parts.append(tag)
+    if get("diags_dir"):
+        import hashlib
+        parts.append("diags" + hashlib.sha1(str(Path(str(get("diags_dir"))).resolve()).encode()).hexdigest()[:6])
+    return "".join(f"_{p}" for p in parts)
+
+
 def parse_ingest_overrides(values) -> dict[str, float]:
     """`NAME=GB_DAY` flags (repeated, or a comma list) to {name: GB/day}. A bad pair stops the run."""
     out: dict[str, float] = {}
@@ -512,18 +548,10 @@ def prepare_account(args):
         # A sensitivity case never shares a run folder, a Drive title or a PDF with the measured run.
         run_key = f"{run_key}_ingest_override"
         acc["meta"]["run_key"] = run_key
-    # The quote differs with each of these, so a rerun with one never replaces the default run's folder, Drive sheets or PDFs.
-    price_flags = [
-        ("support", getattr(args, "support", None), lambda v: f"_support{str(v).lower()}"),
-        ("lookback", getattr(args, "lookback_days", 90) if getattr(args, "lookback_days", 90) != 90 else None, lambda v: f"_lookback{int(v)}"),
-        ("scope", getattr(args, "ech_scope", "priced") if getattr(args, "ech_scope", "priced") != "priced" else None, lambda v: f"_scope{v}"),
-        ("notebook", True if getattr(args, "search_notebook", False) else None, lambda v: "_notebook"),
-        ("nearest", True if getattr(args, "allow_nearest_region", False) else None, lambda v: "_nearest"),
-    ]
-    for _name, value, fmt in price_flags:
-        if value is not None:
-            run_key = f"{run_key}{fmt(value)}"
-            acc["meta"]["run_key"] = run_key
+    suffix = price_flag_suffix(args)
+    if suffix:
+        run_key = f"{run_key}{suffix}"
+        acc["meta"]["run_key"] = run_key
     if getattr(args, "search_per_deployment", False):
         # The one-project-per-deployment price differs from the default method's, so it never replaces that run's
         # folder, Drive sheets or PDFs.

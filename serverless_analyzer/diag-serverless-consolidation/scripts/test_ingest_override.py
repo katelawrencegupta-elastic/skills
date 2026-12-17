@@ -234,5 +234,53 @@ class MediumFixesTests(unittest.TestCase):
         self.assertIn('None if absent else True', source)
 
 
+class QuoteIntegrityTests(unittest.TestCase):
+    def test_the_run_key_carries_every_flag_that_changes_the_quote_and_nothing_at_default(self):
+        from argparse import Namespace
+        from run_account_analysis import price_flag_suffix
+        self.assertEqual(price_flag_suffix(Namespace()), "")
+        self.assertEqual(price_flag_suffix(Namespace(support="Enterprise", lookback_days=90, ech_scope="priced", proxy_days=7,
+                                                     unmeasured="exclude", min_priced_ecu_pct=90.0)), "")
+        self.assertEqual(price_flag_suffix(Namespace(support="Standard")), "_supportstandard")
+        got = price_flag_suffix(Namespace(proxy_days=30, allow_dirty=True, allow_partial=True, skip_deployment_plan=True,
+                                          unmeasured="fail", min_priced_ecu_pct=80.0, keep_serverless_spend=True))
+        for part in ("_proxy30", "_dirty", "_partial", "_noplan", "_unmeasuredfail", "_minpriced80", "_keepspend"):
+            self.assertIn(part, got)
+        a, b = price_flag_suffix(Namespace(diags_dir="/tmp/a")), price_flag_suffix(Namespace(diags_dir="/tmp/b"))
+        self.assertTrue(a.startswith("_diags") and a != b)
+
+    def test_a_search_project_that_failed_without_a_reason_is_failed_not_nothing_to_price(self):
+        from consolidation_headline import classify_groups
+        bar = {"groups": [
+            {"names": ["s"], "solution": "search", "monthly": None, "bulk_gb_day": 0},
+            {"names": ["o"], "solution": "observability", "monthly": None, "bulk_gb_day": 0},
+            {"names": ["p"], "solution": "observability", "monthly": 5.0, "bulk_gb_day": 3}]}
+        got = classify_groups(bar)
+        self.assertEqual([g["names"] for g in got["failed"]], [["s"]])
+        self.assertEqual([g["names"] for g in got["nothing"]], [["o"]])
+
+    def test_eis_lands_only_on_search_groups_the_headline_quoted(self):
+        from consolidation_regional import _sync_plan_to_quote
+        from consolidation_scope import _apply_eis_to_plan
+        acc = {"sizing": {"deployment_plan": {"bars": [{"label": "Ceiling", "monthly": 30.0, "groups": [
+            {"names": ["a"], "solution": "search", "region": "r1", "monthly": 10.0},
+            {"names": ["b"], "solution": "search", "region": "r2", "monthly": 20.0}]}]}},
+            "solutions": {"by_deployment": [{"name": n, "solution": "search"} for n in "ab"]},
+            "cloud": {"by_deployment": [{"name": "a", "region": "r1"}, {"name": "b", "region": "r2"}]}}
+        by_solution = {"search": {"pricing": "quotable (sheet)", "total_mo": 10.0, "by_region": [{"region": "r1", "monthly": 10.0}]}}
+        _sync_plan_to_quote(acc, by_solution)          # r2 is not quoted, so its group leaves the plan
+        _apply_eis_to_plan(acc, 6.0)
+        bar = acc["sizing"]["deployment_plan"]["bars"][0]
+        by = {g["names"][0]: g for g in bar["groups"]}
+        self.assertEqual(by["a"]["monthly"], 16.0)     # all of the EIS, not a weighted share of it
+        self.assertIsNone(by["b"]["monthly"])
+        self.assertEqual(bar["monthly"], 16.0)
+
+    def test_a_k360_observability_region_with_no_daily_field_is_not_skipped_as_zero_bulk(self):
+        import inspect, consolidation_regional
+        source = inspect.getsource(consolidation_regional)
+        self.assertIn('g.get("has_daily")', source)
+
+
 if __name__ == "__main__":
     unittest.main()

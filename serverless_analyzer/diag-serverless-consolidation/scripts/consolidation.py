@@ -532,8 +532,10 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
             group["ech_basis"] = "quote_window"
         else:
             group["ech_basis"] = "lookback_average"
-    _apply_eis_to_plan(acc, float((by_solution.get("search") or {}).get("eis_with_support_mo") or 0))
+    # The sync first: it takes the groups of a region or solution the headline did not quote off the plan. EIS is
+    # then spread over the Search groups that remain, so no EIS dollar lands on a group the sync is about to drop.
     _sync_plan_to_quote(acc, by_solution)
+    _apply_eis_to_plan(acc, float((by_solution.get("search") or {}).get("eis_with_support_mo") or 0))
     priced_months = recent_ech_months_priced(acc, by_solution)
     if isinstance(coverage, dict) and sz.get("ingest_source") == "diagnostics":
         deps = [
