@@ -228,6 +228,12 @@ def _mark_search_unquoted(acc: dict, classified: list[dict]) -> None:
 def _replicate_by_region(acc: dict, by_solution: dict, groups: list[dict], notes: list[str]) -> bool:
     """One serverless project per solution per region. Each project uses its own sizing when one was written.
     """
+    # build_consolidation runs more than once on the same account. The flag is set only by the pass that
+    # sees a Search region without a read-back, so a pass that runs before the sheets are sized must not
+    # leave it behind for the final one: clear it here and let this pass set it again if it still applies.
+    for dep in (acc.get("solutions") or {}).get("by_deployment") or []:
+        if isinstance(dep, dict):
+            dep.pop("search_unquoted", None)
     es3_failures: list[dict] = []
     spans = {}
     for g in groups:
