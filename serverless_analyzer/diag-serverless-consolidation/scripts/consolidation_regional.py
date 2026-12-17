@@ -272,7 +272,11 @@ def _replicate_by_region(acc: dict, by_solution: dict, groups: list[dict], notes
             saved_hit = saved.get((sol, g["region"])) or {}
             saved_rb = saved_hit.get("readback") or {}
             saved_search = sol == "search" and _money(saved_rb.get("monthly_steady_state")) is not None
-            if sol == "search" and g["stored_gb"] > 0 and (str(blk.get("pricing") or "").startswith("es3-estimator") or saved_search):
+            # A Search region whose sheet step ran and failed (no read-back, only an error) is still a Search
+            # sheet region: it is left unquoted, not sent down the generic path that marks it "missing" and
+            # omits Search for every region.
+            saved_search_failed = sol == "search" and bool(saved_hit) and not saved_search
+            if sol == "search" and g["stored_gb"] > 0 and (str(blk.get("pricing") or "").startswith("es3-estimator") or saved_search or saved_search_failed):
                 search_how = region_match_how(saved_hit.get("region_match"))
                 if saved_rb and search_how in {"nearest", "none", "unknown"}:
                     notes.append(f"Search {g['region']} is not on the estimator list, so that region was not quoted.")
