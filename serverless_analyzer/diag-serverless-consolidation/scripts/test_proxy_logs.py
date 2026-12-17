@@ -317,6 +317,108 @@ class SpanHintAndGroupSplitTests(unittest.TestCase):
         self.assertEqual(wl["approximate_hours"], 0)
 
 
+class AsyncRouteTests(unittest.TestCase):
+    DONE = {"id": "job1", "rawResponse": {"is_running": False, "is_partial": False, "columns": [{"name": "hour"}], "values": []}}
+    RUNNING = {"id": "job1", "rawResponse": {"is_running": True}}
+
+    def setUp(self):
+        from unittest import mock
+        pl._async_unavailable.clear()
+        self.addCleanup(pl._async_unavailable.clear)
+        self.calls = []
+        sleep = mock.patch.object(pl.time, "sleep", lambda s: None)
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def script(self, *steps):
+        """Replace the HTTP helper: each step is a body to return or an exception to raise, in call order."""
+        from unittest import mock
+        queue = list(steps)
+
+        def fake(base, key, path, body, method="POST", timeout=pl.CALL_TIMEOUT_S):
+            self.calls.append((method, path))
+            step = queue.pop(0) if queue else self.DONE
+            if isinstance(step, Exception):
+                raise step
+            return step
+
+        patch = mock.patch.object(pl, "_kibana_json", fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def http(code, message="x"):
+        err = pl.ProxyTimeout(message) if code in (408, 504) else RuntimeError(f"proxy logs HTTP {code}: {message!r}")
+        err.http_status = code
+        return err
+
+    def test_a_job_that_is_already_done_returns_without_polling(self):
+        self.script(self.DONE)
+        self.assertEqual(pl.run_esql_async("b", "k", "FROM a")["columns"], [{"name": "hour"}])
+        self.assertEqual(self.calls, [("POST", pl.ASYNC_PATH)])
+
+    def test_a_running_job_is_polled_until_it_is_done(self):
+        self.script(self.RUNNING, self.RUNNING, self.RUNNING, self.DONE)
+        pl.run_esql_async("b", "k", "FROM a")
+        self.assertEqual(self.calls, [("POST", pl.ASYNC_PATH)] + [("POST", pl.ASYNC_PATH + "/job1")] * 3)
+
+    def test_a_job_past_its_budget_is_cancelled_and_raises_a_timeout_so_the_span_halves(self):
+        self.script(self.RUNNING, self.RUNNING)
+        with self.assertRaises(pl.ProxyTimeout):
+            pl.run_esql_async("b", "k", "FROM a", timeout=0)
+        self.assertEqual(self.calls[-1], ("DELETE", pl.ASYNC_PATH + "/job1"))
+
+    def test_a_poll_that_fails_once_is_tried_again_but_three_in_a_row_raise(self):
+        self.script(self.RUNNING, self.http(502, "bad gateway"), self.DONE)
+        pl.run_esql_async("b", "k", "FROM a")
+        self.calls.clear()
+        self.script(self.RUNNING, self.http(502), self.http(502), self.http(502))
+        with self.assertRaises(RuntimeError):
+            pl.run_esql_async("b", "k", "FROM a")
+        self.assertEqual(self.calls[-1][0], "DELETE")
+
+    def test_a_poll_for_a_job_that_is_gone_raises_at_once(self):
+        self.script(self.RUNNING, self.http(404))
+        with self.assertRaises(RuntimeError):
+            pl.run_esql_async("b", "k", "FROM a")
+        self.assertEqual(sum(1 for m, _ in self.calls if m == "POST"), 2)
+
+    def test_a_finished_but_partial_result_is_still_rejected(self):
+        partial = {"id": "job1", "rawResponse": {"is_running": False, "is_partial": True}}
+        self.script(self.RUNNING, partial)
+        with self.assertRaises(RuntimeError) as ctx:
+            pl.run_esql_async("b", "k", "FROM a")
+        self.assertIn("partial", str(ctx.exception))
+
+    def test_a_missing_route_falls_back_to_the_sync_call_and_is_remembered(self):
+        from unittest import mock
+        self.script(self.http(404))
+        sync = mock.Mock(return_value={"columns": [], "values": []})
+        with mock.patch.object(pl, "run_esql_sync", sync):
+            pl.run_esql("b", "k", "FROM a")
+            pl.run_esql("b", "k", "FROM a")
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(self.calls, [("POST", pl.ASYNC_PATH)])   # the second call never asked the async route
+
+    def test_an_answer_that_is_not_a_job_falls_back_to_the_sync_call(self):
+        from unittest import mock
+        self.script({"rawResponse": {"columns": []}})
+        sync = mock.Mock(return_value={"columns": [], "values": []})
+        with mock.patch.object(pl, "run_esql_sync", sync):
+            pl.run_esql("b", "k", "FROM a")
+        sync.assert_called_once()
+
+    def test_a_failing_job_does_not_fall_back_so_the_span_logic_sees_it(self):
+        from unittest import mock
+        self.script(self.http(502, "bad gateway"))
+        sync = mock.Mock()
+        with mock.patch.object(pl, "run_esql_sync", sync):
+            with self.assertRaises(RuntimeError):
+                pl.run_esql("b", "k", "FROM a")
+        sync.assert_not_called()
+        self.assertFalse(pl._async_unavailable.is_set())
+
+
 class ResponseTrustTests(unittest.TestCase):
     OK = {"columns": [{"name": "hour"}], "values": []}
 
@@ -419,7 +521,7 @@ class TimeoutAndCacheTests(unittest.TestCase):
             opener = mock.Mock()
             opener.open.side_effect = err
             with mock.patch.object(pl.urllib.request, "build_opener", return_value=opener):
-                pl.run_esql("https://x", "k", "FROM a")
+                pl.run_esql_sync("https://x", "k", "FROM a")
 
         closed = b'{"ok":false,"message":"backend closed connection"}\n'
         with self.assertRaises(pl.ProxyTimeout):

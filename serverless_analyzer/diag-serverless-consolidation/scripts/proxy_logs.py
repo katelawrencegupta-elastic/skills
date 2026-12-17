@@ -101,8 +101,10 @@ def is_gateway_timeout(code: int, body: bytes) -> bool:
     return code in (408, 504) or (code == 502 and b"backend closed connection" in body)
 
 
-def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
-    """One ES|QL call through Kibana's internal search route. Returns the raw response."""
+def run_esql_sync(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
+    """One ES|QL call through Kibana's synchronous internal search route. Returns the raw response.
+
+    The gateway holds this one connection open for the whole query and drops it after about 120 s."""
     req = urllib.request.Request(
         base + "/internal/search/esql",
         data=json.dumps({"params": {"query": query}}).encode(),
@@ -123,6 +125,106 @@ def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) 
         if isinstance(exc.reason, (socket.timeout, TimeoutError)):
             raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
         raise
+
+
+# The async route. Submit returns at once with an id, and each poll is a short call, so no connection has to
+# outlive the gateway's ~120 s limit. A bad request, a missing route or a missing method means this Kibana does not
+# have it, and the synchronous call is used instead for the rest of the process.
+ASYNC_PATH = "/internal/search/esql_async"
+ASYNC_UNAVAILABLE = (400, 404, 405, 501)
+ASYNC_POLL_S = (1.0, 2.0, 3.0, 5.0)
+ASYNC_POLL_FAILURES = 3
+CALL_TIMEOUT_S = 60
+_async_unavailable = threading.Event()
+
+
+class AsyncUnavailable(RuntimeError):
+    """The async route is not there (or answered with something that is not an async job)."""
+
+
+def _kibana_json(base: str, key: str, path: str, body: dict | None, method: str = "POST", timeout: int = CALL_TIMEOUT_S):
+    req = urllib.request.Request(
+        base + path, data=None if body is None else json.dumps(body).encode(), method=method,
+        headers={"Content-Type": "application/json", "kbn-xsrf": "true", "x-elastic-internal-origin": "kibana"},
+    )
+    req.add_unredirected_header("Authorization", f"ApiKey {key}")
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+            text = resp.read()
+            return json.loads(text) if text else {}
+    except urllib.error.HTTPError as exc:
+        body_bytes = exc.read(300)
+        kind = ProxyTimeout if is_gateway_timeout(exc.code, body_bytes) else RuntimeError
+        err = kind(f"proxy logs HTTP {exc.code}: {body_bytes!r}")
+        err.http_status = exc.code
+        raise err from exc
+    except (socket.timeout, TimeoutError) as exc:
+        raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+        raise
+
+
+def _cancel_async(base: str, key: str, job_id: str) -> None:
+    """Best effort: stop a job nobody will read, so it does not keep running on the logging cluster."""
+    try:
+        _kibana_json(base, key, f"{ASYNC_PATH}/{job_id}", None, method="DELETE", timeout=15)
+    except Exception:
+        pass
+
+
+def run_esql_async(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
+    """One ES|QL call as an async job: submit, then poll until it is done. Returns the raw response.
+
+    `timeout` is the whole job, not one call. A job still running at that point is cancelled and raises
+    `ProxyTimeout`, so the span is halved exactly as a gateway timeout would. A poll that fails is tried again
+    a few times, because the job is still running on the other side. Raises `AsyncUnavailable` when the route
+    is missing.
+    """
+    params = {"params": {"query": query}}
+    started = time.monotonic()
+    try:
+        first = _kibana_json(base, key, ASYNC_PATH, params)
+    except RuntimeError as exc:
+        if getattr(exc, "http_status", None) in ASYNC_UNAVAILABLE:
+            raise AsyncUnavailable(str(exc)) from exc
+        raise
+    job_id = first.get("id") if isinstance(first, dict) else None
+    if not job_id or not isinstance(first.get("rawResponse"), dict):
+        raise AsyncUnavailable("the async route answered without a job id or a rawResponse")
+    body, failures, step = first, 0, 0
+    while (body.get("rawResponse") or {}).get("is_running"):
+        if time.monotonic() - started >= timeout:
+            _cancel_async(base, key, job_id)
+            raise ProxyTimeout(f"proxy logs async job still running after {timeout}s")
+        time.sleep(ASYNC_POLL_S[min(step, len(ASYNC_POLL_S) - 1)])
+        step += 1
+        try:
+            body = _kibana_json(base, key, f"{ASYNC_PATH}/{job_id}", params)
+            failures = 0
+        except (RuntimeError, OSError) as exc:
+            failures += 1
+            if getattr(exc, "http_status", None) == 404 or failures >= ASYNC_POLL_FAILURES:
+                _cancel_async(base, key, job_id)
+                raise
+    return raw_response(body)
+
+
+def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
+    """One ES|QL call: the async route, and the synchronous one when this Kibana has no async route.
+
+    The fallback is only for a route that is not there. A job that fails or times out raises as it would
+    on its own, so `_read_span` retries or halves it. Whether the async route is available is remembered
+    for the process, so a Kibana without it is asked once.
+    """
+    if not _async_unavailable.is_set():
+        try:
+            return run_esql_async(base, key, query, timeout)
+        except AsyncUnavailable as exc:
+            _async_unavailable.set()
+            _log(f"async ES|QL route unavailable ({str(exc)[:120]}); using the synchronous route")
+    return run_esql_sync(base, key, query, timeout)
 
 
 def raw_response(body) -> dict:
