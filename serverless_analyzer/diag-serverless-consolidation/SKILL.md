@@ -42,7 +42,7 @@ python <skill>/scripts/run_consolidation.py --org "ORG NAME" \
 
 ## Before the first run
 
-- **Preflight.** `--preflight` checks `.env`, the Sheets venv, the es3 library, the age of the Serverless regions table and the admin host, and writes nothing. Run it first.
+- **Preflight.** `--preflight` checks `.env`, the Sheets venv, the es3 library, the age of the Serverless regions table, a diff of that table against the live regions page (`python3 scripts/serverless_regions.py` runs it alone and exits 1 when the page has added or dropped a region), and the admin host, and writes nothing. Run it first.
 - **A clean tree.** A tracked change, or an untracked script an import could pick up, stops the run with exit 2. `--allow-dirty` goes on and stamps the PDF DRAFT. Commit the change, or accept the stamp.
 - **A daily-grain org report.** `--reuse` needs a report with a daily billing series. A report fetched at week grain (`run_org_report.py` writes that) stops the run with "no daily billing series". Run without `--reuse` to fetch a daily one, or reuse a report written by `run_account_analysis.py` or `run_consolidation.py`.
 - **The VPN, for the bundle pull.** Pulling diagnostic bundles uses the admin API, which needs the VPN. Bundles already on disk are used with `--diags-dir <dir>` and need no VPN.

@@ -332,6 +332,11 @@ def preflight(args, *, network: bool = True) -> list[dict]:
     else:
         row("region table", True, f"Serverless regions read {SERVERLESS_REGIONS_READ}, {age} days ago")
 
+    if network:
+        from serverless_regions import check_against_page
+        status, detail = check_against_page()
+        row("region page", {"match": True, "changed": False}.get(status), detail)
+
     if network and env and not getattr(args, "skip_vpn_check", False):
         try:
             from urllib.parse import urlsplit

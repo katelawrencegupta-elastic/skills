@@ -1,7 +1,7 @@
 """The regions Elastic Cloud Serverless is offered in. One home for that list.
 
 Source of truth: https://www.elastic.co/docs/deploy-manage/deploy/elastic-cloud/regions
-(the Serverless regions page). Read on 2026-11-19. Refresh `SERVERLESS_REGIONS` from the page
+(the Serverless regions page). Read on 2026-12-17 and diffed with `check_against_page`. Refresh `SERVERLESS_REGIONS` from the page
 when it changes: the page lists "a limited number" of AWS, Azure and GCP regions and says more
 will be added.
 
@@ -13,11 +13,14 @@ is a different matter: that one is still priced at the provider default and flag
 from __future__ import annotations
 
 import datetime as dt
+import re
+import urllib.error
+import urllib.request
 
 from constants import REGION_TABLE_STALE_DAYS
 
 SERVERLESS_REGIONS_URL = "https://www.elastic.co/docs/deploy-manage/deploy/elastic-cloud/regions"
-SERVERLESS_REGIONS_READ = "2026-11-19"
+SERVERLESS_REGIONS_READ = "2026-12-17"
 
 SERVERLESS_REGIONS: dict[str, frozenset[str]] = {
     "aws": frozenset({
@@ -34,6 +37,59 @@ SERVERLESS_REGIONS: dict[str, frozenset[str]] = {
         "europe-west2", "europe-west3", "europe-west4", "us-central1", "us-east1", "us-east4", "us-west1",
     }),
 }
+
+
+def parse_regions_page(text: str) -> dict[str, set[str]]:
+    """The Serverless regions the page lists, by provider, from its markdown tables.
+
+    A `##` heading names the provider (AWS, Azure or GCP) and each `| code | name |` row under it is a region. A
+    heading for anything else (Marketplaces) ends the provider, so its examples are not read as regions.
+    """
+    found: dict[str, set[str]] = {}
+    provider = None
+    for line in str(text or "").splitlines():
+        heading = re.match(r"#{2,}\s+(.*)", line)
+        if heading:
+            title = heading.group(1).lower()
+            provider = "aws" if "amazon" in title or "aws" in title else "azure" if "azure" in title else "gcp" if "google" in title or "gcp" in title else None
+            continue
+        row = re.match(r"\|\s*([a-z][a-z0-9-]*[0-9a-z])\s*\|", line)
+        if provider and row and row.group(1) != "region":
+            found.setdefault(provider, set()).add(row.group(1))
+    return found
+
+
+def diff_against_page(text: str) -> dict[str, dict[str, list[str]]]:
+    """What the page lists that the table does not (`added`) and what the table has that the page dropped (`removed`)."""
+    page = parse_regions_page(text)
+    out: dict[str, dict[str, list[str]]] = {}
+    for provider in sorted(set(page) | set(SERVERLESS_REGIONS)):
+        have, listed = set(SERVERLESS_REGIONS.get(provider, ())), page.get(provider, set())
+        if have != listed:
+            out[provider] = {"added": sorted(listed - have), "removed": sorted(have - listed)}
+    return out
+
+
+def fetch_regions_page(timeout: float = 10.0) -> str:
+    request = urllib.request.Request(SERVERLESS_REGIONS_URL, headers={"Accept": "text/markdown", "User-Agent": "serverless-region-check"})
+    with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 - a fixed https URL
+        return resp.read().decode("utf-8", "replace")
+
+
+def check_against_page(timeout: float = 10.0) -> tuple[str, str]:
+    """(status, detail). `match`, `changed` (the table needs refreshing), or `unreachable` (not evidence of a change)."""
+    try:
+        text = fetch_regions_page(timeout)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return "unreachable", f"the regions page could not be read ({exc})"
+    page = parse_regions_page(text)
+    if sum(len(v) for v in page.values()) < 10:
+        return "unreachable", "the regions page was read but no region tables were found in it, so it was not compared"
+    diff = diff_against_page(text)
+    if not diff:
+        return "match", f"the table matches the live page ({sum(len(v) for v in page.values())} regions)"
+    parts = [f"{p}: +{d['added'] or '[]'} -{d['removed'] or '[]'}" for p, d in diff.items()]
+    return "changed", "the page differs from SERVERLESS_REGIONS (" + "; ".join(parts) + "). Refresh serverless_regions.py and SERVERLESS_REGIONS_READ"
 
 
 def region_table_age_days(on=None) -> int | None:
@@ -154,3 +210,10 @@ def solution_provider(acc: dict, solution: str, default=None):
         and d.get("ingest_source") not in ("inactive", "unsupported_region")
     ]
     return group_provider(acc, names, default)
+
+
+if __name__ == "__main__":
+    import sys
+    status, detail = check_against_page()
+    print(f"{status}: {detail}")
+    sys.exit(0 if status == "match" else 1)
