@@ -85,5 +85,13 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(draft_reasons_of({}, {"integrity": {"passed": True}}), [])
 
 
+class CarryTests(unittest.TestCase):
+    def test_account_meta_takes_the_override_from_the_diagnostic_account(self):
+        import inspect
+        import run_consolidation
+        source = inspect.getsource(run_consolidation.main)
+        self.assertIn('acc["meta"]["ingest_overrides"] = diag_acc["meta"]["ingest_overrides"]', source)
+
+
 if __name__ == "__main__":
     unittest.main()

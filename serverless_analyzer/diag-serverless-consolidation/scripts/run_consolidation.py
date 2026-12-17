@@ -1339,6 +1339,9 @@ def main() -> None:
         _apply_diagnostic_report_view(acc, diag_acc)
         acc["consolidation"] = diag_acc.get("consolidation")
         acc.setdefault("meta", {})["method"] = (diag_acc.get("meta") or {}).get("method")
+        # The brief and the PDF read their draft reasons from this account, not from the diagnostic one.
+        if (diag_acc.get("meta") or {}).get("ingest_overrides"):
+            acc["meta"]["ingest_overrides"] = diag_acc["meta"]["ingest_overrides"]
         # The account now carries the diagnostic quote, so it carries that quote's window figures too.
         for key in ("quote_lookback_requested", "quote_lookback_days", "quote_daily_avg", "quote_monthly_ecu", "quote_usage_factor", "quote_ingest_factor"):
             if key in (diag_acc.get("ecu") or {}):
