@@ -796,6 +796,29 @@ def series_rates(stats: dict, streams: list, alias: dict, explain: dict, created
     }
 
 
+def _zone_region(zone: str, provider: str | None = None) -> str | None:
+    """The region a cloud availability zone sits in: `europe-west1-b` -> `europe-west1`, `eu-west-1a` -> `eu-west-1`.
+
+    None for a zone that carries no region name (Azure's are numbers).
+    """
+    z = str(zone or "").strip().lower()
+    if re.fullmatch(r"[a-z]+-[a-z]+\d+-[a-z]", z):          # GCP
+        return z.rsplit("-", 1)[0]
+    if re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d[a-z]", z):     # AWS
+        return z[:-1]
+    return None
+
+
+def bundle_cloud_region(nodes_info: dict) -> str | None:
+    """The one region every node's `availability_zone` attribute names, else None (none, or more than one)."""
+    regions = {
+        _zone_region(((n or {}).get("attributes") or {}).get("availability_zone"))
+        for n in ((nodes_info or {}).get("nodes") or {}).values()
+    }
+    regions.discard(None)
+    return regions.pop() if len(regions) == 1 else None
+
+
 def analyze_bundle(path: Path, *, captured: datetime) -> dict:
     """Bulk GB/day, retention, and primary store size from one diagnostic zip."""
     with zipfile.ZipFile(path) as archive:
@@ -811,6 +834,7 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
         state = _zip_json(archive, "/cluster_state.json") or {}
         alias = _zip_json(archive, "/alias.json") or {}
         recovery = _zip_json(archive, "/recovery.json") or {}
+        nodes_info = _zip_json(archive, "/nodes.json") or {}
 
     # A member that is present and empty is a failed capture, not a quiet cluster. With no nodes there is no
     # collection time, so every write phase is 0 and the bundle would read as 0 GB/day with nothing flagged.
@@ -981,6 +1005,8 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
         basis, days = "partial", weighted
     return {
         "cluster": health.get("cluster_name"),
+        # The cloud region the nodes report, for a deployment whose billing carries none.
+        "cloud_region": bundle_cloud_region(nodes_info),
         "bulk_gb_day": round(gb_day, 3),
         "uptime_days_min": round(min(hot_up), 1) if hot_up else None,
         "retention_days": round(days, 3) if days else None,

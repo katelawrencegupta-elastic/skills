@@ -325,6 +325,22 @@ def apply_diagnostics(
     active_info = (out.get("deployments") or {}).get("active") or {}
     active_names = set(active_info.get("names") or [])
     use_active = bool(active_info.get("month")) and bool(active_names)
+    # Billing that names no region (no `Cloud-*` capacity SKU) leaves the region null. The bundle's nodes
+    # report their availability zone, so a deployment with a provider and no region takes the bundle's.
+    for cloud_row in (out.get("cloud") or {}).get("by_deployment") or []:
+        if cloud_row.get("region") or not cloud_row.get("name"):
+            continue
+        hit = match(cloud_row["name"], cloud_row.get("id"))
+        found = (hit or {}).get("cloud_region")
+        if found:
+            cloud_row["region"] = found
+            cloud_row["region_source"] = "diagnostic_bundle"
+            if not cloud_row.get("provider"):
+                cloud_row["provider"] = (out.get("cloud") or {}).get("summary", {}).get("provider")
+    cloud_regions = {r.get("region") for r in (out.get("cloud") or {}).get("by_deployment") or [] if r.get("region")}
+    summary = (out.get("cloud") or {}).get("summary")
+    if isinstance(summary, dict) and not summary.get("region") and len(cloud_regions) == 1:
+        summary["region"] = next(iter(cloud_regions))
     region_by_name = {
         d.get("name"): (d.get("provider"), d.get("region"))
         for d in ((out.get("cloud") or {}).get("by_deployment") or [])
