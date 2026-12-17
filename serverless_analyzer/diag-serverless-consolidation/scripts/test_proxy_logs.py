@@ -219,6 +219,104 @@ class DeadlineTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
 
 
+class SpanHintAndGroupSplitTests(unittest.TestCase):
+    day = datetime(2026, 11, 16, tzinfo=timezone.utc)
+    DEP2 = "b" * 32
+    COLS = [{"name": n} for n in ("hour", "search_requests", "peak_minute_search_qps", "search_latency_p90_ms", "search_latency_p99_ms")]
+
+    @staticmethod
+    def span_hours(query):
+        start, end = query.split('@timestamp >= "')[1][:13], query.split('@timestamp < "')[1][:13]
+        return int((datetime.fromisoformat(end + ":00") - datetime.fromisoformat(start + ":00")).total_seconds() // 3600)
+
+    def ok(self, query, requests=3600, peak=1.0, p90=20.0):
+        start = query.split('@timestamp >= "')[1][:13]
+        return {"columns": self.COLS, "values": [[f"{start}:00:00.000Z", requests, peak, p90, 40.0]]}
+
+    def test_a_day_that_timed_out_teaches_the_next_days_the_size_that_worked(self):
+        calls = []
+
+        def gateway(base, key, query):
+            hours = self.span_hours(query)
+            calls.append(hours)
+            if hours > 6:
+                raise pl.ProxyTimeout("timed out")
+            return self.ok(query)
+
+        hint = pl.SpanHint()
+        pl._read_span("b", "k", [DEP], self.day, self.day + timedelta(days=1), gateway, pause=0, hint=hint)
+        self.assertEqual(calls, [24, 12, 6, 6, 6, 6])  # 24 and 12 time out, then the 6 h pieces read; the second 12 h is cut at once
+        self.assertEqual(hint.hours, 6)
+        calls.clear()
+        next_day = self.day + timedelta(days=1)
+        pl._read_span("b", "k", [DEP], next_day, next_day + timedelta(days=1), gateway, pause=0, hint=hint)
+        self.assertEqual(calls, [6, 6, 6, 6])   # no 24 h or 12 h call is made at all
+
+    def test_a_blip_that_a_retry_cleared_does_not_shrink_the_hint(self):
+        calls = []
+
+        def blip(base, key, query):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("proxy logs HTTP 502")
+            return self.ok(query)
+
+        hint = pl.SpanHint()
+        pl._read_span("b", "k", [DEP], self.day, self.day + timedelta(days=1), blip, pause=0, hint=hint)
+        self.assertEqual(hint.hours, 24)
+
+    def test_a_span_that_cannot_be_read_teaches_nothing(self):
+        def always(base, key, query):
+            raise pl.ProxyTimeout("timed out")
+
+        hint = pl.SpanHint()
+        with self.assertRaises(RuntimeError):
+            pl._read_span("b", "k", [DEP], self.day, self.day + timedelta(days=1), always, pause=0, hint=hint)
+        self.assertEqual(hint.hours, 24)
+
+    def test_when_time_halving_runs_out_the_deployments_are_read_in_two_groups(self):
+        calls = []
+
+        def heavy(base, key, query):
+            both = DEP in query and self.DEP2 in query
+            calls.append((self.span_hours(query), both))
+            if both:
+                raise pl.ProxyTimeout("timed out")   # only the two deployments together are too much, at any span
+            return self.ok(query, requests=1000 if DEP in query else 500, peak=2.0 if DEP in query else 3.0,
+                           p90=10.0 if DEP in query else 40.0)
+
+        rows = pl._read_span("b", "k", [DEP, self.DEP2], self.day, self.day + timedelta(hours=1), heavy, pause=0)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertTrue(row["approx"])
+        self.assertEqual(row["search_requests"], 1500)
+        self.assertEqual(row["peak_minute_search_qps"], 5.0)               # the sum of the two peaks: an upper bound
+        self.assertAlmostEqual(row["p90"], (10.0 * 1000 + 40.0 * 500) / 1500)   # weighted by requests
+        self.assertEqual(sum(1 for _, both in calls if not both), 2)
+
+    def test_one_deployment_is_never_split_and_the_group_split_is_capped(self):
+        def always(base, key, query):
+            raise RuntimeError("proxy logs HTTP 502")
+
+        calls = []
+
+        def counting(base, key, query):
+            calls.append(1)
+            raise RuntimeError("proxy logs HTTP 502")
+
+        with self.assertRaises(RuntimeError):
+            pl._read_span("b", "k", [DEP], self.day, self.day + timedelta(hours=1), always, attempts=1, pause=0)
+        ids = [f"{i:032x}" for i in range(20)]
+        with self.assertRaises(RuntimeError):
+            pl._read_span("b", "k", ids, self.day, self.day + timedelta(hours=1), counting, attempts=1, pause=0)
+        self.assertLessEqual(len(calls), 2 ** (pl.MAX_ID_SPLIT_DEPTH + 1))
+
+    def test_an_exact_read_has_no_approximate_hours(self):
+        wl = pl.search_workload("b", "k", [DEP], days=1, now=datetime(2026, 11, 18, tzinfo=timezone.utc),
+                                run=lambda b, k, q: self.ok(q))
+        self.assertEqual(wl["approximate_hours"], 0)
+
+
 class ResponseTrustTests(unittest.TestCase):
     OK = {"columns": [{"name": "hour"}], "values": []}
 

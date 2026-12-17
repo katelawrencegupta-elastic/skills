@@ -20,6 +20,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,10 +37,35 @@ REQUEST_TIMEOUT_S = 300
 # A span that keeps failing is halved at most this many times (24 h, 12 h, 6 h, 3 h). Halving is for a
 # gateway that times out on a big span; it is not a way to keep retrying a cluster that is down.
 MAX_SPLIT_DEPTH = 3
+# Once a span cannot be halved further in time, its deployments are split into two groups and read apart, at most
+# this many times (eight groups). Unlike time, this is not exact: see `_merge_groups`.
+MAX_ID_SPLIT_DEPTH = 3
 # A finished UTC day is cached once it is this many hours old, so a late-arriving log line cannot be frozen
 # into the cache. The cache key is the query text, so a change to the query, the user-agent list or the
 # deployment ids is a different key and never reads an old day.
 CACHE_SETTLE_HOURS = 6
+
+
+class SpanHint:
+    """The longest span, in hours, that has not yet timed out in this run. Shared by every day of one `search_workload`.
+
+    A day that had to be halved teaches the days after it: they start at the size that worked instead of
+    each paying the gateway's ~120 s wait on a span it is known to refuse. It only shrinks, and only on a
+    timeout, so a blip that a retry cleared never makes later days smaller.
+    """
+
+    def __init__(self, hours: int = 24):
+        self._hours = max(1, int(hours))
+        self._lock = threading.Lock()
+
+    @property
+    def hours(self) -> int:
+        with self._lock:
+            return self._hours
+
+    def timed_out_at(self, hours: int) -> None:
+        with self._lock:
+            self._hours = max(1, min(self._hours, int(hours) // 2))
 
 
 class ProxyTimeout(RuntimeError):
@@ -248,14 +274,61 @@ def _past(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
+def _merge_groups(parts: list[list[dict]]) -> list[dict]:
+    """Hourly rows read for separate groups of deployments, as one row per hour.
+
+    This is not exact, which is why a merged hour is flagged `approx`. Requests add up. The query's peak-minute
+    QPS is a maximum over the minutes of the whole set, and the groups' own peaks need not fall in the same
+    minute, so their sum is an upper bound: it can overstate the QPS, never understate it. The p90 and p99 are
+    weighted by each group's requests. Time halving has none of this, because the query groups by hour.
+    """
+    by_hour: dict[datetime, list[dict]] = {}
+    for rows in parts:
+        for row in rows:
+            by_hour.setdefault(row["hour"], []).append(row)
+    out = []
+    for hour in sorted(by_hour):
+        group = by_hour[hour]
+        merged = {"hour": hour, "approx": True,
+                  "search_requests": sum(r["search_requests"] for r in group),
+                  "peak_minute_search_qps": sum(r["peak_minute_search_qps"] for r in group)}
+        for name in ("p90", "p99"):
+            have = [r for r in group if r[name] is not None]
+            weight = sum(r["search_requests"] for r in have)
+            if not have:
+                merged[name] = None
+            elif weight > 0:
+                merged[name] = sum(r[name] * r["search_requests"] for r in have) / weight
+            else:
+                merged[name] = max(r[name] for r in have)
+        out.append(merged)
+    return out
+
+
 def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pause: float = 5.0,
-               deadline: float | None = None, depth: int = 0) -> list[dict]:
+               deadline: float | None = None, depth: int = 0, hint: SpanHint | None = None,
+               id_depth: int = 0) -> list[dict]:
     """One span of hours. A gateway timeout or dropped connection is retried, then the span is split in half.
 
     `deadline` is a `time.monotonic()` instant. Past it no further call is made and no further wait is
     taken: the span raises, and the caller records the region as unread. A span is halved at most
     `MAX_SPLIT_DEPTH` times. Without a deadline the retries and halving are bounded only by those two.
+
+    `hint` (see `SpanHint`) cuts a span longer than the size already known to work before any call is made.
+    When halving in time has run out, the deployments are split into two groups and read apart, at most
+    `MAX_ID_SPLIT_DEPTH` times. That merge is approximate (`_merge_groups`).
     """
+    hours = int((end - start).total_seconds() // 3600)
+    if hint is not None and hours > 1 and hours > hint.hours:
+        size = hint.hours
+        _log(f"cutting {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} into {size} h spans: a longer one already timed out in this run")
+        rows: list[dict] = []
+        cursor = start
+        while cursor < end:
+            nxt = min(cursor + timedelta(hours=size), end)
+            rows += _read_span(base, key, deployment_ids, cursor, nxt, run, attempts, pause, deadline, depth, hint, id_depth)
+            cursor = nxt
+        return rows
     last: Exception | None = None
     for attempt in range(attempts):
         if _past(deadline):
@@ -280,13 +353,25 @@ def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pa
                 if deadline is not None:
                     wait = max(0.0, min(wait, deadline - time.monotonic()))
                 time.sleep(wait)
-    hours = int((end - start).total_seconds() // 3600)
-    if hours <= 1 or depth >= MAX_SPLIT_DEPTH or _past(deadline):
-        raise RuntimeError(f"proxy logs failed for {start:%Y-%m-%d %H:00} UTC: {last}")
-    mid = start + timedelta(hours=hours // 2)
-    _log(f"splitting {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} at {mid:%H:00} (depth {depth} -> {depth + 1}, {_left(deadline)})")
-    return (_read_span(base, key, deployment_ids, start, mid, run, attempts, pause, deadline, depth + 1)
-            + _read_span(base, key, deployment_ids, mid, end, run, attempts, pause, deadline, depth + 1))
+    fail = f"proxy logs failed for {start:%Y-%m-%d %H:00} UTC: {last}"
+    if _past(deadline):
+        raise RuntimeError(fail)
+    if hours > 1 and depth < MAX_SPLIT_DEPTH:
+        mid = start + timedelta(hours=hours // 2)
+        _log(f"splitting {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} at {mid:%H:00} (depth {depth} -> {depth + 1}, {_left(deadline)})")
+        rows = (_read_span(base, key, deployment_ids, start, mid, run, attempts, pause, deadline, depth + 1, hint, id_depth)
+                + _read_span(base, key, deployment_ids, mid, end, run, attempts, pause, deadline, depth + 1, hint, id_depth))
+        if hint is not None and isinstance(last, ProxyTimeout):
+            hint.timed_out_at(hours)   # learned only once the halves have read, so a span that cannot be read teaches nothing
+        return rows
+    if len(deployment_ids) > 1 and id_depth < MAX_ID_SPLIT_DEPTH:
+        half = len(deployment_ids) // 2
+        _log(f"splitting {len(deployment_ids)} deployment(s) of {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} into {half} + "
+             f"{len(deployment_ids) - half} (id depth {id_depth} -> {id_depth + 1}, {_left(deadline)}); the merged hours are approximate")
+        parts = [_read_span(base, key, group, start, end, run, attempts, pause, deadline, depth, hint, id_depth + 1)
+                 for group in (deployment_ids[:half], deployment_ids[half:])]
+        return _merge_groups(parts)
+    raise RuntimeError(fail)
 
 
 def _cache_file(cache_dir: Path, deployment_ids: list[str], start: datetime, end: datetime) -> Path:
@@ -340,6 +425,7 @@ def search_workload(
     _log(f"workload start: {len(deployment_ids)} deployment(s), {days} day(s), {workers} worker(s), {_left(deadline)}")
     began_all = time.monotonic()
 
+    hint = SpanHint()
     done: list[int] = []
     from_cache: list[int] = []
     cacheable_before = now - timedelta(hours=CACHE_SETTLE_HOURS)
@@ -352,7 +438,7 @@ def search_workload(
                 done.append(1)
                 from_cache.append(1)
                 return rows
-        rows = _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline)
+        rows = _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline, hint=hint)
         if path is not None:
             _cache_save(path, rows)
         done.append(1)
@@ -368,7 +454,9 @@ def search_workload(
         saved = " The days read are kept for the next run." if cache_dir else ""
         raise RuntimeError(f"{exc} ({len(done)} of {days} days read.{saved})") from exc
     hours: list[dict] = [row for part in parts for row in part]
-    _log(f"workload read {len(hours)} hourly row(s) in {time.monotonic() - began_all:.1f}s")
+    approximate = sum(1 for row in hours if row.get("approx"))
+    _log(f"workload read {len(hours)} hourly row(s) in {time.monotonic() - began_all:.1f}s"
+         + (f"; {approximate} of them merged from separate deployment groups (peak QPS is an upper bound)" if approximate else ""))
     if not hours:
         raise RuntimeError("the proxy logs returned no external search or request traffic for these deployments")
     result = summarize(hours, total_hours=days * 24)
@@ -397,6 +485,8 @@ def search_workload(
         "window_end": (today - timedelta(days=1)).strftime("%Y-%m-%d"),
         "deployments": list(deployment_ids),
         "cached_days": len(from_cache),
+        # Hours read as separate deployment groups and merged. Their peak QPS is an upper bound, not the measured peak.
+        "approximate_hours": approximate,
         # Hours with requests, the hours the shares count. rows_returned also counts zero-request rows.
         "sampled_hours": sum(int(row.get("hours") or 0) for row in result.values()),
         "rows_returned": len(hours),
