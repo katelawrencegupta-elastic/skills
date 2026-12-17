@@ -170,6 +170,10 @@ def _estimation_limit_notes(cov: dict) -> list[str]:
         "retention_unmeasured": "Diagnostic retention is missing for some measured bulk; those rows are excluded from the weighted retention month.",
         "retention_unaged": "Some retained data has no ILM delete phase and no data-stream retention; it is left out of the retention month, with no default age assumed.",
         "retention_month_missing": "No retention age could be ascertained, so no retention month was written and Observability and Security were not quoted.",
+        "retention_capped": "Retention is above the estimator's 36 months, so 36 was written and retained data is understated.",
+        "retention_skew": "The store-weighted retention month is well above the age weighted by each deployment's bulk, so Observability and Security may be overpriced.",
+        "duplicate_bundle": "A deployment had more than one diagnostic bundle. The newest was read.",
+        "diagnostic_bundle_unreadable": "Some diagnostic bundles could not be read, so those deployments have no measurement.",
         "short_diagnostic_window": "Some diagnostic bulk rates came from nodes up for under two days.",
         "bulk_rate_fallback": "Some bulk rates were estimated without a measured ILM write phase.",
         "unrated_ingest": "Some stored indices took writes but have no measured ingest rate; the quote may understate ingest.",
@@ -3322,7 +3326,8 @@ def _fleet_rows(acc: dict) -> list[list]:
         rows.append([
             label,
             "Quote-window read-back × (that scenario's ECU ÷ the quote-window ECU). Not re-estimated. EIS stays at its own figure.",
-            f"Scale {_formula_num(row.get('scale'), 3)}. ECH {_formula_num(row.get('ech_ecu_mo'), 2)} ECU/month.",
+            f"Scale {_formula_num(row.get('scale'), 3)}. ECH {_formula_num(row.get('ech_ecu_mo'), 2)} ECU/month"
+            + (f" ({row.get('ech_basis')})." if row.get("ech_basis") else "."),
             _formula_money(row.get("serverless_mo")),
         ])
     return rows
@@ -3902,7 +3907,9 @@ def per_cluster_section(c: dict, *, new_page: bool = True) -> str:
         rest = []
         for i in range(len(steps)):
             vals = [float((r["steps"][i] or {}).get("monthly") or 0) for r in folded]
-            rest.append(usd(sum(vals)))
+            unpriced_n = sum(1 for r in folded if (r["steps"][i] or {}).get("unpriced"))
+            # A cluster whose project has no price is not $0, so the fold says how many it leaves out.
+            rest.append(usd(sum(vals)) + (f" + {unpriced_n} unpriced" if unpriced_n else ""))
         rows.append([f"{len(folded)} smaller clusters", "", "", bulk_cell(sum(float(r.get("bulk_gb_day") or 0) for r in folded))] + rest)
         tones.append("muted")
     if unsized_folded:
@@ -4436,7 +4443,8 @@ def _ceiling_rows(c: dict) -> tuple[list[list], list, list[dict]]:
     if folded:
         rows.append([f"{len(folded)} smaller clusters", "", "", bulk_cell(sum(float(r.get("bulk_gb_day") or 0) for r in folded)),
                      usd(sum(float(peak_by[r.get("name")]) if r.get("name") in peak_by else float((ech_by.get(r.get("name")) or {}).get("ech_cost_mo") if (ech_by.get(r.get("name")) or {}).get("ech_cost_mo") is not None else (ech_by.get(r.get("name")) or {}).get("ech_ecu_mo") or 0) for r in folded)),
-                     usd(sum(float(((r.get("steps") or [None])[0] or {}).get("monthly") or 0) for r in folded))])
+                     usd(sum(float(((r.get("steps") or [None])[0] or {}).get("monthly") or 0) for r in folded))
+                     + (lambda n: f" + {n} unpriced" if n else "")(sum(1 for r in folded if ((r.get("steps") or [None])[0] or {}).get("unpriced")))])
         tones.append("muted")
     return rows, tones, rows_in
 

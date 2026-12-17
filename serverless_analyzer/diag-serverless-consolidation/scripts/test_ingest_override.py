@@ -189,5 +189,50 @@ class RemainingFixesTests(unittest.TestCase):
         self.assertIn("user_agent IS NULL OR NOT", query)
 
 
+class MediumFixesTests(unittest.TestCase):
+    def test_a_rate_limit_403_is_retried_and_other_403s_are_not(self):
+        from sheets_io import _retryable_status
+        self.assertTrue(_retryable_status(429))
+        self.assertTrue(_retryable_status(503))
+        self.assertTrue(_retryable_status(403, b'{"error": {"errors": [{"reason": "userRateLimitExceeded"}]}}'))
+        self.assertFalse(_retryable_status(403, b'{"error": {"errors": [{"reason": "forbidden"}]}}'))
+        self.assertFalse(_retryable_status(404))
+
+    def test_two_zips_of_one_deployment_do_not_stop_an_override(self):
+        rows = [dict(_row("a", 10.0), id="X"), dict(_row("a", 12.0), id="x")]
+        changed = apply_ingest_overrides(rows, {"a": 50.0})
+        self.assertEqual(len(changed), 2)
+        rows = [dict(_row("a", 10.0), id="X"), dict(_row("a", 12.0), id="y")]
+        with self.assertRaises(SystemExit):
+            apply_ingest_overrides(rows, {"a": 50.0})
+
+    def test_a_shared_name_suffix_is_not_part_of_the_name_the_admin_console_lists(self):
+        from diag_account import _base_name
+        self.assertEqual(_base_name("prod [ab12cd34]"), "prod")
+        self.assertEqual(_base_name("prod"), "prod")
+        self.assertEqual(_base_name("prod [x]"), "prod [x]")
+
+    def test_a_retention_over_36_months_is_a_limit(self):
+        import diag_account
+        source = open(diag_account.__file__).read()
+        self.assertIn('"code": "retention_capped"', source)
+
+    def test_eis_is_not_priced_for_unsized_search_when_the_scope_is_unavailable(self):
+        from consolidation_regional import _priced_search_names
+        acc = {"solutions": {"by_deployment": [
+            {"name": "live", "solution": "search", "gb": 10.0, "ingest_source": "diagnostics"},
+            {"name": "gone", "solution": "search", "gb": 0.0, "ingest_source": "decommissioned"},
+            {"name": "nobundle", "solution": "search", "gb": 0.0, "ingest_source": "active_no_bundle"}]},
+            "cloud": {"by_deployment": []}, "sizing": {"ingest_source": "diagnostics"}}
+        by_solution = {"search": {"pricing": "quotable (sheet)", "total_mo": 100}}
+        self.assertEqual(_priced_search_names(acc, by_solution, {"status": "unavailable"}), {"live"})
+
+    def test_the_proxy_key_preflight_reads_the_environment_and_only_warns(self):
+        import inspect, run_consolidation
+        source = inspect.getsource(run_consolidation.preflight)
+        self.assertIn("os.environ.get(name)", source)
+        self.assertIn('None if absent else True', source)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -196,7 +196,7 @@ def regional_quote(
             item["annual_year1"] = None
             item["annual_steady_state"] = None
         item["sizing_monthly"] = item["monthly"]
-        item["pricing"] = how
+        item["pricing"] = how if gb > 0 else "not priced: no local store to split the read-back on"
         priced.append(item)
     return {
         "mode": "store_split",
@@ -266,9 +266,12 @@ def _replicate_by_region(acc: dict, by_solution: dict, groups: list[dict], notes
                 region_daily = float(g.get("daily_raw_gb") or 0)
             except (TypeError, ValueError):
                 region_daily = 0.0
-            if sol == "security":
-                if region_daily <= 0:
-                    continue
+            # The regional sizing step writes no sheet for a region with nothing to price, so the region has no read-back
+            # to wait for. Counting it as "missing" pushed the whole solution off per-region pricing onto a store split.
+            if sol in ("security", "observability") and region_daily <= 0:
+                continue
+            if sol == "search" and g["stored_gb"] <= 0:
+                continue
             saved_hit = saved.get((sol, g["region"])) or {}
             saved_rb = saved_hit.get("readback") or {}
             saved_search = sol == "search" and _money(saved_rb.get("monthly_steady_state")) is not None
@@ -551,7 +554,7 @@ def _priced_search_names(acc: dict, by_solution: dict, scope: dict | None) -> se
             continue
         if accepted_regions is not None and region_by_name.get(name) not in accepted_regions:
             continue
-        if scope is not None:
+        if scope is not None and "unpriced" in scope:
             if name in unpriced_names:
                 continue
         elif unpriced_reason(dep, by_solution, diagnostic) is not None:

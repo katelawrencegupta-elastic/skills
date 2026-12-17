@@ -68,6 +68,11 @@ def one_bundle_per_deployment(rows: list[dict]) -> tuple[list[dict], list[dict]]
     return kept, superseded
 
 
+def _base_name(name: str) -> str:
+    """A deployment name without the ` [id8]` suffix the org report adds when two deployments share a name."""
+    return re.sub(r"\s*\[[0-9a-fA-F]{6,}\]\s*$", "", str(name or ""))
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
@@ -389,6 +394,8 @@ def apply_diagnostics(
     dropped_gb = 0.0
     snapshot_gb = 0.0
     no_age: list[dict] = []  # bulk with no measured retention
+    # A Search deployment's retention age never sets the month, so the retention warnings leave its bundle out.
+    search_keys: set[str] = set()
     unrated_rows: list[dict] = []
     unrated_known = False
     active_info = (out.get("deployments") or {}).get("active") or {}
@@ -524,7 +531,7 @@ def apply_diagnostics(
             if days is None:
                 dep["retention_unmeasured"] = True
                 dep["retention_days"] = None
-                if float(hit.get("bulk_gb_day") or 0) > 0:
+                if float(hit.get("bulk_gb_day") or 0) > 0 and (dep.get("solution") or "search") != "search":
                     no_age.append({
                         "name": dep.get("name"),
                         "bulk_gb_day": round(float(hit.get("bulk_gb_day") or 0), 3),
@@ -558,11 +565,13 @@ def apply_diagnostics(
                 "solution": "cloud_tracker_classification",
             }
             dep["diag_id"] = hit.get("id")
+            if (dep.get("solution") or "search") == "search":
+                search_keys.add(_bundle_key(hit))
             up = hit.get("uptime_days_min")
             dep["uptime_days_min"] = up
             if up is not None and float(up) < 2:
                 short.append({"name": dep["name"], "uptime_days": up})
-        elif admin_norm is not None and _norm(name) not in admin_norm:
+        elif admin_norm is not None and _norm(_base_name(name)) not in admin_norm:
             if name:
                 decommissioned_names.append(name)
             dep["k360_gb"] = dep.get("gb")
@@ -632,7 +641,7 @@ def apply_diagnostics(
             row["field_sources"]["data_stored_gb"] = "diagnostics"
     unmatched_diags = [r.get("name") for r in rows if _bundle_key(r) not in used]
     skipped_bundles = skipped_keys
-    _known = [(float(r.get("store_gb") or 0), r.get("retention_known_share")) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles]
+    _known = [(float(r.get("store_gb") or 0), r.get("retention_known_share")) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles and _bundle_key(r) not in search_keys]
     _store = sum(gb for gb, _share in _known)
     unaged_share = None
     if _store > 0 and all(share is not None for _gb, share in _known):
@@ -648,8 +657,8 @@ def apply_diagnostics(
             "within_threshold": r.get("retention_basis") == "policy",
         }
         for r in active_rows
-        if r.get("retention_basis") == "partial"
-        or float(r.get("retention_unaged_share") or 0) > 0
+        if _bundle_key(r) not in search_keys
+        and (r.get("retention_basis") == "partial" or float(r.get("retention_unaged_share") or 0) > 0)
     ]
     bulk_sum = sum(float(r.get("bulk_gb_day") or 0) for r in active_rows)
     active_store = sum(float(r.get("store_gb") or 0) for r in active_rows)
@@ -843,6 +852,17 @@ def apply_diagnostics(
                 "count as much as a large long-lived one."
             ),
             "severity": "medium",
+        })
+    capped_days = float(meta_out.get("retention_index_days") or 0) if meta_out.get("retention_month_basis") == "index_average" else 0.0
+    if retention_ok and capped_days / DAYS_PER_MONTH > 36.001:
+        limitations.append({
+            "code": "retention_capped",
+            "severity": "high",
+            "detail": (
+                f"The store-weighted retention is {capped_days:,.0f} days ({capped_days / DAYS_PER_MONTH:.1f} months), but the "
+                "estimator holds 36 months at most, so 36 is written and retained data is priced at "
+                f"{36 * DAYS_PER_MONTH / capped_days:.0%} of its size. The Observability and Security price is understated."
+            ),
         })
     skew = (
         retention_skew(ech_deployments, meta_out.get("retention_index_days"))

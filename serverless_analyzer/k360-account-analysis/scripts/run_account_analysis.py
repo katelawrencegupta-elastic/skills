@@ -512,6 +512,18 @@ def prepare_account(args):
         # A sensitivity case never shares a run folder, a Drive title or a PDF with the measured run.
         run_key = f"{run_key}_ingest_override"
         acc["meta"]["run_key"] = run_key
+    # The quote differs with each of these, so a rerun with one never replaces the default run's folder, Drive sheets or PDFs.
+    price_flags = [
+        ("support", getattr(args, "support", None), lambda v: f"_support{str(v).lower()}"),
+        ("lookback", getattr(args, "lookback_days", 90) if getattr(args, "lookback_days", 90) != 90 else None, lambda v: f"_lookback{int(v)}"),
+        ("scope", getattr(args, "ech_scope", "priced") if getattr(args, "ech_scope", "priced") != "priced" else None, lambda v: f"_scope{v}"),
+        ("notebook", True if getattr(args, "search_notebook", False) else None, lambda v: "_notebook"),
+        ("nearest", True if getattr(args, "allow_nearest_region", False) else None, lambda v: "_nearest"),
+    ]
+    for _name, value, fmt in price_flags:
+        if value is not None:
+            run_key = f"{run_key}{fmt(value)}"
+            acc["meta"]["run_key"] = run_key
     if getattr(args, "search_per_deployment", False):
         # The one-project-per-deployment price differs from the default method's, so it never replaces that run's
         # folder, Drive sheets or PDFs.

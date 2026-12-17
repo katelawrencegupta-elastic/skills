@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -327,19 +328,29 @@ def write_search_sheet(drive, local_dir: Path, parent_id: str, title: str, resul
     return {"local": str(path), "url": uploaded["url"], "spreadsheet_id": uploaded["id"]}
 
 
+def _retryable_status(status, content=b"") -> bool:
+    """Quota and server errors wait and retry. Drive reports a rate limit as 403, so that one is read by its reason."""
+    if status in (429, 500, 502, 503, 504):
+        return True
+    if status == 403:
+        text = content.decode("utf-8", "replace") if isinstance(content, (bytes, bytearray)) else str(content or "")
+        return any(reason in text for reason in ("rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"))
+    return False
+
+
 def _execute(build, attempts: int = 6):
     """Run a Drive or Sheets request. Quota, 5xx, and a dropped connection wait and try again."""
     delay = 20
     for attempt in range(attempts):
         try:
             return build().execute()
-        except (TimeoutError, ConnectionError):
+        except (TimeoutError, ConnectionError, ssl.SSLError):
             if attempt + 1 == attempts:
                 raise
         except Exception as exc:
             # HttpError is identified by name so a unit test can run without the Google client.
             status = getattr(getattr(exc, "resp", None), "status", None)
-            if type(exc).__name__ != "HttpError" or status not in (429, 500, 502, 503, 504) or attempt + 1 == attempts:
+            if type(exc).__name__ != "HttpError" or not _retryable_status(status, getattr(exc, "content", b"")) or attempt + 1 == attempts:
                 raise
         time.sleep(delay)
         delay = min(delay * 2, 60)

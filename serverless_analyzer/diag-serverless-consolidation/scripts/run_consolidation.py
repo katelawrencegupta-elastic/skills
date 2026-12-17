@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
+import os
 import subprocess
 import sys
 import time
@@ -293,8 +294,9 @@ def preflight(args, *, network: bool = True) -> list[dict]:
             ]
             row(".env", not missing, f"missing {', '.join(missing)}" if missing else f"{env_path} has the keys a run needs")
             # Search is quoted from the service proxy request logs, so a run with Search needs them too.
-            absent = [name for name in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY") if not env.get(name)]
-            row("Proxy logs", not absent, f"missing {', '.join(absent)}: Search is left unquoted without them" if absent else "PROXY_LOGS_URL and PROXY_LOGS_API_KEY are set")
+            absent = [name for name in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY") if not (env.get(name) or os.environ.get(name))]
+            # Only an account with Search needs them, and the preflight cannot see that, so this warns (None), not fails.
+            row("Proxy logs", None if absent else True, f"missing {', '.join(absent)} in .env and the environment: Search is left unquoted without them" if absent else "PROXY_LOGS_URL and PROXY_LOGS_API_KEY are set")
 
     py = _sheets_py()
     row("Sheets venv", py.is_file(), str(py) if py.is_file() else f"missing at {py} — no estimator copy can be filled (references/setup.md)")
@@ -385,7 +387,8 @@ def run_manifest(args, acc: dict, started: float, *, preflight_rows: list[dict] 
         },
         "organization_ids": [str(i) for i in (org.get("ids") or []) if i],
         "method": meta.get("method"),
-        "draft": bool(meta.get("draft") or meta.get("ingest_overrides")),
+        "draft": bool(draft_reasons_of(meta, cons)),
+        "draft_reasons": draft_reasons_of(meta, cons),
         "ingest_source": sz.get("ingest_source"),
         "diagnostics_status": sz.get("diagnostics_status"),
         "preflight": preflight_rows or [],
@@ -836,7 +839,7 @@ def apply_ingest_overrides(rows: list[dict], overrides: dict[str, float]) -> lis
     if missing:
         known = ", ".join(sorted({str(r.get("name")) for r in rows if r.get("name")}))
         raise SystemExit(f"ERROR: --ingest-override names no bundle: {', '.join(missing)}. Bundles: {known}")
-    shared = [orig for low, (orig, _gb) in wanted.items() if len(by_name[low]) > 1]
+    shared = [orig for low, (orig, _gb) in wanted.items() if len({str(r.get("id") or id(r)).lower() for r in by_name[low]}) > 1]
     if shared:
         raise SystemExit(f"ERROR: --ingest-override {', '.join(shared)} names more than one bundle, and each would take the full GB/day. Name a deployment with one bundle.")
     changed: list[dict] = []
@@ -948,6 +951,11 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
                     f"ERROR: {len(download_failed)} diagnostic download(s) failed after retries: {names}. "
                     "Rerun to collect them, or pass --allow-missing-diags to quote without them."
                 )
+            if errors and not getattr(args, "allow_missing_diags", False):
+                raise SystemExit(
+                    f"ERROR: the diagnostic pull failed: {'; '.join(errors)}. Deployments with no bundle on disk would be "
+                    "left out of the quote. Rerun, or pass --allow-missing-diags to quote what is already on disk."
+                )
             if errors and not any(out_dir.glob("*.zip")):
                 sz["diagnostics_status"] = "; ".join(errors)
                 return None
@@ -959,13 +967,15 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     captured = datetime.fromtimestamp(max(p.stat().st_mtime for p in zips), timezone.utc)
     # Bundles from --diags-dir, or any zips already on disk, are never compared with the billing window
     # unless the VPN branch above already said so. A bundle is a snapshot: months-old ones price an old fleet.
-    age_days = (datetime.now(timezone.utc) - captured).days
-    if age_days > DIAGNOSTIC_STALE_DAYS and not any(p["code"] == "stale_diagnostic_bundles" for p in pending):
+    now_utc = datetime.now(timezone.utc)
+    ages = {p.name: (now_utc - datetime.fromtimestamp(p.stat().st_mtime, timezone.utc)).days for p in zips}
+    old = {name: age for name, age in ages.items() if age > DIAGNOSTIC_STALE_DAYS}
+    if old and not any(p["code"] == "stale_diagnostic_bundles" for p in pending):
         stage(
             "stale_diagnostic_bundles",
-            f"the newest diagnostic zip in {out_dir} was written {age_days} days ago (more than {DIAGNOSTIC_STALE_DAYS}), "
-            "so the quote measures the fleet as it was then, against a current billing window. "
-            "A copied or re-downloaded zip carries a newer date than its capture.",
+            f"{len(old)} of {len(zips)} diagnostic zips in {out_dir} were written more than {DIAGNOSTIC_STALE_DAYS} days ago "
+            f"(the oldest {max(old.values())} days: {', '.join(sorted(old)[:4])}), so the quote measures those deployments as they "
+            "were then, against a current billing window. A copied or re-downloaded zip carries a newer date than its capture.",
         )
     try:
         rows = parse_diagnostics(out_dir, captured=captured, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
@@ -976,6 +986,18 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     if not rows:
         sz["diagnostics_status"] = "no diagnostic rows"
         return None
+    read_ids = {str(r.get("id") or "").lower() for r in rows}
+    excluded_ids = {str(i).lower() for i in (getattr(args, "exclude_ids", None) or [])}
+    unreadable = sorted(
+        p.name for p in zips
+        if p.stem.split("__")[-1].lower() not in read_ids | excluded_ids
+    )
+    if unreadable:
+        stage(
+            "diagnostic_bundle_unreadable",
+            f"{len(unreadable)} diagnostic zip(s) could not be read and are not in the quote: {', '.join(unreadable[:6])}. "
+            "Their deployments are counted as having no bundle. Capture them again.",
+        )
     overridden = apply_ingest_overrides(rows, getattr(args, "ingest_overrides", None) or {})
     if overridden:
         stage(
@@ -1255,6 +1277,7 @@ def main() -> None:
         )
     # 4. Diagnostics are the default ingest. K360 stored-GB ÷ retention is the backup.
     diag_acc = None
+    diag_failed = False
     if acc["sizing"]["triggered"] and not args.skip_diags:
         try:
             diag_acc = _diagnostics_document(acc, infra, folder, env, args)
@@ -1262,6 +1285,14 @@ def main() -> None:
             warn(acc, "diagnostics_unavailable", f"the diagnostic consolidation failed ({ex!r}). No measured quote was produced.")
             acc["sizing"]["diagnostics_status"] = f"diagnostics consolidation failed ({ex!r})"
             diag_acc = None
+            diag_failed = True
+    if not args.skip_diags and not diag_failed:
+        if not acc["sizing"]["triggered"]:
+            warn(acc, "sizing_not_triggered", "ECH is not above the sizing threshold of the account, so no Serverless quote was produced. "
+                 "Run run_account_analysis.py --force-sizing to quote it anyway.", "medium")
+        elif diag_acc is None:
+            why = acc["sizing"].get("diagnostics_status") or "no reason was recorded"
+            warn(acc, "diagnostics_unavailable", f"no measured quote was produced: {why}. This run carries the account report only.")
     seal_text(acc_path, json.dumps(acc, indent=2))
 
     k360_for_pdf = None
