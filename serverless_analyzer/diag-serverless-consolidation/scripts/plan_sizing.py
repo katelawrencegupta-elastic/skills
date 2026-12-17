@@ -509,7 +509,9 @@ def plan_sheet_jobs(rows: list[dict], *, run_key: str, name_suffix: str, force_m
                 solution = "observability"
             bulk = float(summary.get("bulk_gb_day") or 0)
             if bulk <= 0:
-                groups.append({"sheet": None, "names": summary.get("names") or [], "bulk_gb_day": 0})
+                # Nothing is ingested, so the project prices at $0 as a Search project with no store does. A missing
+                # price here read as a gap and left the whole bar unpriced.
+                groups.append({"sheet": None, "names": summary.get("names") or [], "bulk_gb_day": 0, "monthly": 0.0, "no_bulk": True})
                 continue
             written = force_months or summary.get("months_written")
             if not written:

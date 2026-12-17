@@ -283,8 +283,12 @@ def _read_each_deployment(row: dict, region_ingest: dict, base: str, key: str, *
             continue
         try:
             ingest = ingest_from_diagnostics(dep)
-        except ValueError:
-            ingest = region_ingest
+        except ValueError as exc:
+            # Its traffic is read but its ingest is not. Taking the region's ingest would price this deployment
+            # at the whole region's docs/s, so it is left to the store share like a deployment that failed.
+            proxy_logs._log(f"deployment {name}: ingest UNREAD: {str(exc)[:200]}")
+            errors[name] = f"ingest could not be read from its diagnostics: {exc}"
+            continue
         proxy_logs._log(f"deployment {name}: read in {time.monotonic() - began:.1f}s")
         blocks[name] = {
             "search": proxy["search"], "ingest": ingest, "source": SOURCE,

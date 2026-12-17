@@ -1464,5 +1464,33 @@ class RolloverCoverageTests(unittest.TestCase):
         self.assertIsNone(cov["retention_rollover_days"])
         self.assertIsNone(cov["retention_rollover_unknown_share"])
         self.assertFalse(any(row["code"] == "retention_rollover_unknown" for row in cov["estimation_limits"]))
+
+
+class FixesFromReviewTests(unittest.TestCase):
+    def test_two_bundles_for_one_deployment_read_the_newer_not_the_smaller(self):
+        import os
+        from diag_account import one_bundle_per_deployment
+        with tempfile.TemporaryDirectory() as d:
+            old, new = Path(d) / "a__x.zip", Path(d) / "a-renamed__x.zip"
+            old.write_text("o"); new.write_text("n")
+            os.utime(old, (1000, 1000)); os.utime(new, (2000, 2000))
+            rows = [
+                {"name": "a", "id": "X", "file": str(old), "bulk_gb_day": 90.0},
+                {"name": "a", "id": "x", "file": str(new), "bulk_gb_day": 10.0},
+                {"name": "b", "id": "y", "file": "", "bulk_gb_day": 5.0},
+            ]
+            kept, superseded = one_bundle_per_deployment(rows)
+        self.assertEqual([r["file"] for r in kept if r["id"] == "x"], [str(new)])
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(superseded[0]["file"], "a__x.zip")
+        self.assertEqual(superseded[0]["kept"], "a-renamed__x.zip")
+
+    def test_a_project_with_no_store_has_no_share_of_the_orgs_traffic(self):
+        from es3_estimate import workload_share
+        self.assertEqual(workload_share(0, 100), 0.0)
+        self.assertEqual(workload_share(0, 0), 1.0)
+        self.assertEqual(workload_share(50, 100), 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

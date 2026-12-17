@@ -402,6 +402,24 @@ class PerDeploymentTrafficTests(unittest.TestCase):
         self.assertEqual(block["search"], region["search"])
         self.assertEqual(si.search_allocation({**acc(), "workload": wl})["basis"], "mixed")
 
+    def test_a_deployment_whose_ingest_cannot_be_read_does_not_take_the_regions_ingest(self):
+        orig = si.ingest_from_diagnostics
+        calls = {"n": 0}
+        def flaky(row):
+            calls["n"] += 1
+            if len(row.get("names") or []) == 1 and row.get("names") != ["s-us-1", "s-us-2"] and calls["n"] > 1:
+                raise ValueError("no docs")
+            return orig(row)
+        si.ingest_from_diagnostics = flaky
+        try:
+            wl = si.regional_workloads(acc(), "https://x", "k", days=2, now=self.now, run=self.run_by_id, workers=1, per_deployment=True)
+        finally:
+            si.ingest_from_diagnostics = orig
+        region = wl["regions"]["us-central1"]
+        self.assertTrue(set(region.get("by_deployment_errors") or {}) | set(region.get("by_deployment") or {}))
+        for name, own in (region.get("by_deployment") or {}).items():
+            self.assertNotEqual(own["ingest"], region["ingest"], name)
+
     def test_allocation_says_per_deployment_when_every_deployment_was_read(self):
         wl = self.read(per_deployment=True)
         out = si.search_allocation({**acc(), "workload": wl})

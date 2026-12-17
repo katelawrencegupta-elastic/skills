@@ -35,6 +35,39 @@ def _bundle_key(row: dict) -> str:
     return str(row.get("id") or row.get("name") or "")
 
 
+def _bundle_age(row: dict) -> tuple[float, float]:
+    """(file modified time, bulk): the newer bundle wins, and between equals the one that measured more."""
+    try:
+        mtime = Path(str(row.get("file"))).stat().st_mtime if row.get("file") else 0.0
+    except OSError:
+        mtime = 0.0
+    return mtime, float(row.get("bulk_gb_day") or 0)
+
+
+def one_bundle_per_deployment(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(rows, superseded): one bundle per deployment id. A deployment with two bundles is read on its newest.
+
+    The rows arrive sorted by bulk, so a plain dict keyed on the id would keep the smallest bulk and report the
+    other as used. The bundle left out is named so the quote can say which one it did not read.
+    """
+    best: dict[str, dict] = {}
+    for row in rows:
+        key = str(row.get("id") or "").lower()
+        if not key:
+            continue
+        if key not in best or _bundle_age(row) > _bundle_age(best[key]):
+            best[key] = row
+    kept, superseded = [], []
+    for row in rows:
+        key = str(row.get("id") or "").lower()
+        if key and best[key] is not row:
+            superseded.append({"name": row.get("name"), "id": row.get("id"), "file": Path(str(row.get("file") or "")).name or None,
+                               "bulk_gb_day": row.get("bulk_gb_day"), "kept": Path(str(best[key].get("file") or "")).name or None})
+        else:
+            kept.append(row)
+    return kept, superseded
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
@@ -287,6 +320,7 @@ def apply_diagnostics(
         raise ValueError(f"unmeasured must be one of {', '.join(UNMEASURED_MODES)}")
     admin_norm = None if admin_names is None else {_norm(n) for n in admin_names}
     out = copy.deepcopy(acc)
+    rows, superseded = one_bundle_per_deployment(rows)
     by_exact = {r["name"]: r for r in rows if r.get("name")}
     by_norm = {_norm(r["name"]): r for r in rows if r.get("name")}
     by_id = {str(r["id"]).lower(): r for r in rows if r.get("id")}
@@ -738,6 +772,12 @@ def apply_diagnostics(
         limitations.append({"code": "retention_unaged", "count": len(unaged_retention_rows), "names": [r["name"] for r in unaged_retention_rows[:12]], "severity": "medium"})
     if short:
         limitations.append({"code": "short_diagnostic_window", "count": len(short), "deployments": short[:12], "severity": "medium"})
+    if superseded:
+        limitations.append({
+            "code": "duplicate_bundle", "count": len(superseded), "severity": "medium",
+            "detail": "A deployment had more than one bundle. The newest was read and the others were not: "
+                      + "; ".join(f"{d['name']} ({d['file']} not read, {d['kept']} read)" for d in superseded[:6]),
+        })
     if float(coverage.get("bulk_fallback_gb_day") or 0) > 0:
         limitations.append({"code": "bulk_rate_fallback", "bulk_gb_day": coverage["bulk_fallback_gb_day"], "severity": "medium"})
     if unrated and unrated.get("indices"):
