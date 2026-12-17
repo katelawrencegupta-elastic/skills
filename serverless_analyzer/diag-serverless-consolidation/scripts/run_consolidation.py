@@ -377,7 +377,7 @@ def run_manifest(args, acc: dict, started: float, *, preflight_rows: list[dict] 
         },
         "organization_ids": [str(i) for i in (org.get("ids") or []) if i],
         "method": meta.get("method"),
-        "draft": bool(meta.get("draft")),
+        "draft": bool(meta.get("draft") or meta.get("ingest_overrides")),
         "ingest_source": sz.get("ingest_source"),
         "diagnostics_status": sz.get("diagnostics_status"),
         "preflight": preflight_rows or [],
@@ -1349,6 +1349,8 @@ def main() -> None:
         acc["consolidation"] = diag_acc.get("consolidation")
         acc.setdefault("meta", {})["method"] = (diag_acc.get("meta") or {}).get("method")
         # The brief and the PDF read their draft reasons from this account, not from the diagnostic one.
+        # A partial run's limit is already on the diagnostic account. Only the flag is carried here.
+        acc["meta"]["draft"] = bool((diag_acc.get("meta") or {}).get("draft") or acc["meta"].get("draft"))
         if (diag_acc.get("meta") or {}).get("ingest_overrides"):
             acc["meta"]["ingest_overrides"] = diag_acc["meta"]["ingest_overrides"]
         # The account now carries the diagnostic quote, so it carries that quote's window figures too.

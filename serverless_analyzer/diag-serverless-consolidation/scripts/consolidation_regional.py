@@ -761,6 +761,13 @@ def _sync_plan_to_quote(acc: dict, by_solution: dict) -> None:
                 group["left_out_of_quote"] = True
                 gap = True
                 continue
+            if group.get("search_left_out"):
+                # The headline quotes this Search region and the ECH side counts this project's bill, so a project
+                # that failed to price is a gap. Carrying it at $0 would overstate the reduction.
+                group["monthly"] = None
+                group["unpriced_reason"] = str(group["search_left_out"])
+                gap = True
+                continue
             if group.get("monthly") is None:
                 gap = True
                 continue

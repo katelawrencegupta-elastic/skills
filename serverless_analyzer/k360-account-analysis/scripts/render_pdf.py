@@ -222,7 +222,7 @@ def _method_bit(meta: dict) -> str:
     """
     method = (meta or {}).get("method") or {}
     commit = method.get("commit")
-    dirty = bool(method.get("uncommitted_changes") or (meta or {}).get("draft"))
+    dirty = bool(method.get("uncommitted_changes") or (meta or {}).get("draft") or (meta or {}).get("ingest_overrides"))
     parts = []
     if commit:
         parts.append(f" · method {esc(commit)}")
@@ -5484,7 +5484,7 @@ def render_consolidation_html(acc: dict) -> str:
     pricing_src = re.sub(r"\s*parent \S+ \([^)]*\)", "", str(svl.get("pricing_source") or "")).strip(" ·")
     B.append(section("Reconciliation and what to confirm before quoting", recon + f"<div class='foot'>Source: {foot_src}{(' · ' + esc(pricing_src)) if pricing_src else ''} · generated {esc(m.get('generated_at'))}{_method_bit(m)} · only estimator read-backs are quotable $</div>", new_page=True))
     # A quote that fails its own integrity checks is not verified, so it is stamped like a dirty tree is.
-    draft = bool(((m.get("method") or {}).get("uncommitted_changes")) or m.get("draft") or integrity_failed)
+    draft = bool(((m.get("method") or {}).get("uncommitted_changes")) or m.get("draft") or m.get("ingest_overrides") or integrity_failed)
     title = f"{m.get('customer')} — serverless consolidation estimate" if hide_saving_words else f"{m.get('customer')} — serverless consolidation savings"
     return page(title, "".join(B), kind="consolidation", draft=draft)
 

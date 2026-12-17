@@ -693,6 +693,10 @@ def _apply_eis_to_plan(acc: dict, eis_with_support: float) -> None:
         for group in bar.get("groups") or []:
             names = [name for name in (group.get("names") or []) if name]
             if names and all(((by_name.get(name) or {}).get("solution") or "search") == "search" for name in names):
+                # A group with no price, or one the plan left out, takes no EIS. Giving it a number would turn a
+                # gap into a priced project and hide it from the gap checks.
+                if group.get("monthly") is None or group.get("search_left_out"):
+                    continue
                 search_groups.append(group)
         if not search_groups:
             continue

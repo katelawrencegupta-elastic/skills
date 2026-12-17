@@ -92,6 +92,42 @@ class CarryTests(unittest.TestCase):
         source = inspect.getsource(run_consolidation.main)
         self.assertIn('acc["meta"]["ingest_overrides"] = diag_acc["meta"]["ingest_overrides"]', source)
 
+    def test_account_meta_takes_the_partial_run_draft_from_the_diagnostic_account(self):
+        import inspect
+        import run_consolidation
+        source = inspect.getsource(run_consolidation.main)
+        self.assertIn('acc["meta"]["draft"] = bool((diag_acc.get("meta") or {}).get("draft")', source)
+
+    def test_a_partial_run_is_a_draft_reason(self):
+        self.assertEqual(draft_reasons_of({"draft": True}, {"integrity": {"passed": True}}), ["partial run"])
+
+    def test_the_pdf_stamps_an_ingest_override_draft(self):
+        render = (K360 / "render_pdf.py").read_text()
+        self.assertIn('m.get("ingest_overrides")', render)
+        self.assertIn('(meta or {}).get("ingest_overrides")', render)
+
+    def test_a_search_group_that_failed_is_a_gap_and_takes_no_eis(self):
+        from consolidation_regional import _sync_plan_to_quote
+        from consolidation_scope import _apply_eis_to_plan
+        def acc():
+            return {"sizing": {"deployment_plan": {"bars": [{"label": "Ceiling", "monthly": 10, "groups": [
+                {"names": ["a"], "monthly": 10},
+                {"names": ["b"], "monthly": 0.0, "search_left_out": "sheet error"},
+                {"names": ["c"], "monthly": None, "unpriced_reason": "unpriced"}]}]}},
+                "solutions": {"by_deployment": [{"name": n, "solution": "search"} for n in "abc"]},
+                "cloud": {"by_deployment": [{"name": n, "region": "r1"} for n in "abc"]}}
+        a = acc()
+        _apply_eis_to_plan(a, 6.0)
+        groups = a["sizing"]["deployment_plan"]["bars"][0]["groups"]
+        self.assertEqual(groups[0]["monthly"], 16.0)       # the priced group takes all of it
+        self.assertEqual(groups[1]["monthly"], 0.0)
+        self.assertIsNone(groups[2]["monthly"])            # still unpriced, not turned into $0
+        _sync_plan_to_quote(a, {"search": {"pricing": "quotable", "total_mo": 16, "by_region": [{"region": "r1", "monthly": 16}]}})
+        bar = a["sizing"]["deployment_plan"]["bars"][0]
+        self.assertIsNone(groups[1]["monthly"])
+        self.assertEqual(groups[1]["unpriced_reason"], "sheet error")
+        self.assertTrue(bar.get("gap"))
+
 
 if __name__ == "__main__":
     unittest.main()
