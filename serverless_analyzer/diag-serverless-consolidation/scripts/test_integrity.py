@@ -1758,5 +1758,18 @@ class SupportBriefTests(unittest.TestCase):
         self.assertEqual(consolidation_brief(acc)["support_tier_source"], "--support")
 
 
+class CloudRowProviderTest(unittest.TestCase):
+    def test_row_without_billed_provider_takes_its_own_deployment_provider(self):
+        from analyze import cloud_section
+        org = {"deployments": {"items": [
+            {"name": "ta-gcp-eu", "provider": "GCP"}, {"name": "aws-one", "provider": "AWS"}]}}
+        infra = {"summary": {"provider": "AWS"}, "by_deployment": [
+            {"name": "ta-gcp-eu", "provider": None, "region": None},
+            {"name": "aws-one", "provider": "AWS", "region": "us-east-1"}]}
+        rows = {r["name"]: r for r in cloud_section(org, infra)["by_deployment"]}
+        self.assertEqual(rows["ta-gcp-eu"]["provider"], "GCP")
+        self.assertEqual(rows["aws-one"]["provider"], "AWS")
+
+
 if __name__ == "__main__":
     unittest.main()

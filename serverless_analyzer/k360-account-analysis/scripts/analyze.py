@@ -393,6 +393,9 @@ def cloud_section(org: dict, infra: dict | None) -> dict:
         rows.append(
             {
                 **r,
+                # Billing that names no `Cloud-*` capacity SKU leaves the row's provider null. The deployment's
+                # own record still has it, and a later step would otherwise fill the account-wide provider.
+                "provider": r.get("provider") or m.get("provider"),
                 "version": m.get("version"),
                 "template": m.get("template"),
                 "platform": m.get("platform"),
