@@ -35,7 +35,7 @@ _account_root = find_skill("k360-account-analysis", HERE)
 K360_SCRIPTS = scripts_dir(_account_root)
 sys.path.insert(0, str(K360_SCRIPTS))
 
-from consolidation import apply_quote_lookback, billed_series, build_consolidation  # noqa: E402
+from consolidation import apply_quote_lookback, build_consolidation  # noqa: E402
 from diag_inputs import ESTIMATE_MONTHS, written_month  # noqa: E402
 from privacy import seal_text  # noqa: E402
 from render_pdf import export_documents, support_uplift_drivers  # noqa: E402
@@ -416,24 +416,6 @@ def quote_options_from(args) -> dict:
         "min_priced_ecu_pct": float(getattr(args, "min_priced_ecu_pct", 90.0)),
         "keep_serverless_spend": bool(getattr(args, "keep_serverless_spend", False)),
     }
-
-
-def _estimator_flags(args) -> list[str]:
-    """Flags for size_serverless.py. xlsx export is off unless --xlsx was passed."""
-    flags: list[str] = []
-    if getattr(args, "xlsx", False):
-        flags.append("--xlsx")
-    if getattr(args, "always_copy", False):
-        flags.append("--always-copy")
-    if getattr(args, "fresh", False):
-        flags.append("--fresh")
-    if getattr(args, "allow_nearest_region", False):
-        flags.append("--allow-nearest-region")
-    if getattr(args, "search_notebook", False):
-        flags.append("--search-notebook")
-    if getattr(args, "support", None):
-        flags += ["--support", str(args.support)]
-    return flags
 
 
 def _half_dollar(rate) -> bool:

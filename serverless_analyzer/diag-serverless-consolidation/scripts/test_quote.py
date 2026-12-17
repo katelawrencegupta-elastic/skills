@@ -26,7 +26,6 @@ from admin_diags import _parse_zip, parse_diagnostics, pull_diagnostics  # noqa:
 from consolidation import apply_quote_lookback, build_consolidation  # noqa: E402
 from quote_checks import echo_gate  # noqa: E402
 from run_consolidation import (  # noqa: E402
-    _estimator_flags,
     consolidation_brief,
     method_stamp,
     quote_pdf_jobs,
@@ -244,15 +243,6 @@ class EfficiencyTests(unittest.TestCase):
         acc["consolidation"] = build_consolidation(acc, None)
         self.assertEqual(consolidation_brief(acc)["method"]["commit"], "abc1234")
         self.assertIn("method abc1234 + uncommitted changes", render_consolidation_html(acc))
-
-    def test_xlsx_export_is_off_unless_asked(self):
-        class Args:
-            xlsx = False
-            always_copy = False
-
-        self.assertEqual(_estimator_flags(Args()), [])
-        Args.xlsx = True
-        self.assertEqual(_estimator_flags(Args()), ["--xlsx"])
 
     def test_two_zip_parse_matches_the_serial_rows(self):
         captured = datetime(2026, 11, 1, tzinfo=timezone.utc)

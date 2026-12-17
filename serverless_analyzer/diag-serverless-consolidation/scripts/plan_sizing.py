@@ -692,9 +692,7 @@ def _plan_solution(cloud_row: dict, measured: dict) -> str:
     use = str(cloud_row.get("use_case") or "").lower()
     if use in known:
         return use
-    template = str(cloud_row.get("template") or "").lower()
-    if any(token in template for token in ("vector", "storage", "search")):
-        return "search"
+    # Anything else is priced as Search, on its store.
     return "search"
 
 

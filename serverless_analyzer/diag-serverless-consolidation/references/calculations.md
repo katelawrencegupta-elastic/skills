@@ -93,7 +93,7 @@ A step that ran degraded is a limit too, not a line on the terminal. `run_consol
 |---|---|
 | `admin_list_unavailable` | The admin deployment list could not be read, so a billed deployment with no bundle counts as missing a diagnostic rather than decommissioned |
 | `diagnostic_pull_failed` | A diagnostic pull failed for an organization; deployments in it may have no bundle. A second organization's failure is appended to the detail of the same entry |
-| `stale_diagnostic_bundles` | No fresh diagnostics could be pulled, or the newest zip (including any under `--diags-dir`) is more than 30 days old by file date, so the quote was measured from zips already on disk |
+| `stale_diagnostic_bundles` | No fresh diagnostics could be pulled, or any zip (including any under `--diags-dir`) is more than 30 days old by file date, so the quote was measured from zips already on disk |
 | `diagnostic_download_failed` | Downloads failed after retries and `--allow-missing-diags` kept the run going |
 | `sheets_venv_missing` | No estimator copy was filled, so the quote has no sheet read-back |
 | `sizing_step_failed` | The estimator sizing step failed; the document keeps the measured inputs and is a draft |

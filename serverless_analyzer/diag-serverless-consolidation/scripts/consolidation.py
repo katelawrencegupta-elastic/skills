@@ -166,7 +166,7 @@ def _callouts(per: list[dict], fragmentation: dict, tail_block: dict, compositio
         top = per[0]
         oh = f"{top['overhead_pct']}% fixed overhead" if top.get("overhead_pct") is not None else "fixed overhead not available"
         gb_bit = f"{top['stored_gb']:,.0f} GB" if top["gb_known"] else (f"its size now reports under {top['size_now_on']}" if top.get("size_now_on") else "no current size")
-        callouts.append({"tone": "info", "title": f"Largest deployment: {top['name']}", "detail": f"{top['ech_ecu_mo']:,.0f} ECU/mo, {gb_bit}, {oh}. Deployments are not priced alone. The estimate is one project per solution in each region."})
+        callouts.append({"tone": "info", "title": f"Largest deployment: {top['name']}", "detail": f"{top['ech_ecu_mo']:,.0f} ECU/mo, {gb_bit}, {oh}. The headline prices each deployment as its own project. The floor consolidates them to one project per solution in each region."})
     active_fixed = fragmentation.get("fixed_overhead_ecu_mo") or 0
     if active_fixed:
         quote_days = int(e["quote_lookback_days"]) if e.get("quote_lookback_days") else None
@@ -968,7 +968,7 @@ def build_consolidation(acc: dict, infra: dict | None) -> dict:
         "stored_gb": round(sum(r["stored_gb"] for r in per), 1),
         "ech_ecu_mo": round(sum(r["ech_ecu_mo"] for r in per), 2),
         "fixed_overhead_ecu_mo": round(sum((r["fixed_overhead_ecu_mo"] or 0) for r in per), 2),
-        "note": "One estimator read-back per solution. Deployments are ECU, GB, and overhead share, not a second price.",
+        "note": "Deployments are ECU, GB, and overhead share of the estimator read-backs, not a second price.",
     }
     if fragmentation["ech_ecu_mo"]:
         fragmentation["fixed_overhead_pct"] = round(100 * fragmentation["fixed_overhead_ecu_mo"] / fragmentation["ech_ecu_mo"], 1)

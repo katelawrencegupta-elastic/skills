@@ -218,7 +218,7 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
         }
         if per_deployment and len(row.get("deps") or {}) >= 2:
             own_blocks, own_errors = _read_each_deployment(
-                row, ingest, base, key, days=days, now=now, run=run, workers=workers, deadline=deadline,
+                row, base, key, days=days, now=now, run=run, workers=workers, deadline=deadline,
                 budget_s=deployment_budget_s, cache_dir=cache_dir, use_cache=use_cache)
             regions[region]["by_deployment"] = own_blocks
             if own_errors:
@@ -264,7 +264,7 @@ def regional_workloads(acc: dict, base: str, key: str, *, days: int = proxy_logs
     return out
 
 
-def _read_each_deployment(row: dict, region_ingest: dict, base: str, key: str, *, days: int, now, run, workers: int,
+def _read_each_deployment(row: dict, base: str, key: str, *, days: int, now, run, workers: int,
                           deadline: float | None, budget_s: float | None, cache_dir, use_cache: bool) -> tuple[dict, dict]:
     """(blocks, errors) for each Search deployment of one region, read on its own deployment id."""
     blocks: dict[str, dict] = {}
