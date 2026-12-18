@@ -19,13 +19,17 @@ from pathlib import Path
 # Cloud-Enterprise_aws.es.datahot.c6gd_us-east-1_3502080_3
 # Cloud-Standard_gcp.es.datafrozen.n2.68x10x95_gcp-europe-west1_61440_2
 # Cloud-Enterprise_azure.kibana.fsv2_azure-eastus2_1024_1
+# gcp.es.datahot.n2.68x10x45_gcp-europe-west3_16384_2   (some GCP deployments bill with no `Cloud-<plan>_` prefix)
 _SKU = re.compile(
-    r"^Cloud-(?P<plan>[^_]+)_(?P<provider>aws|gcp|azure|ibm)\."
+    r"^(?:Cloud-(?P<plan>[^_]+)_)?(?P<provider>aws|gcp|azure|ibm)\."
     r"(?P<product>[a-z]+)\."
     r"(?:(?P<tier>datahot|datawarm|datacold|datafrozen|master|coordinating|ml|ingest)\.)?"
     r"(?P<instance>[^_]+)_(?P<region>[^_]+)_(?P<ram_mb>\d+)_(?P<zones>\d+)$",
     re.IGNORECASE,
 )
+
+# Lucene regex for the capacity SKUs: with the `Cloud-<plan>_` prefix, or a bare `<provider>.<product>...._<region>_<ramMB>_<zones>`.
+SKU_INCLUDE = "(Cloud-.*|(aws|gcp|azure|ibm)[.].*_[0-9]+_[0-9]+)"
 
 NON_CAPACITY_TYPES = (
     "data-transfer-in",
@@ -212,7 +216,7 @@ def fetch_infra(base: str, key: str, org: dict) -> dict:
                     "aggs": {
                         "ecu": {"sum": {"field": "cost"}},
                         "cloud_skus": {
-                            "terms": {"field": "sku", "size": 60, "include": "Cloud-.*"},
+                            "terms": {"field": "sku", "size": 60, "include": SKU_INCLUDE},
                             "aggs": {"ecu": {"sum": {"field": "cost"}}},
                         },
                         # latest-month SKUs show the *current* shape (zones / RAM)
@@ -230,7 +234,7 @@ def fetch_infra(base: str, key: str, org: dict) -> dict:
                     "aggs": {"ecu": {"sum": {"field": "cost"}}},
                 },
                 "cloud_skus_total": {
-                    "terms": {"field": "sku", "size": 300, "include": "Cloud-.*", "order": {"ecu": "desc"}},
+                    "terms": {"field": "sku", "size": 300, "include": SKU_INCLUDE, "order": {"ecu": "desc"}},
                     "aggs": {"ecu": {"sum": {"field": "cost"}}},
                 },
                 # Serverless projects bill under hex-id deployment names + serverless.* SKUs;
@@ -322,7 +326,8 @@ def fetch_infra(base: str, key: str, org: dict) -> dict:
         tier_ecu[p["tier"]] += e
         inst_ecu[p["instance"]] += e
         inst_tier[p["instance"]] = p["tier"]
-        plan_ecu[p["plan"]] += e
+        if p["plan"]:
+            plan_ecu[p["plan"]] += e
         zones_ecu[p["zones"]] += e
 
     by_dep = []

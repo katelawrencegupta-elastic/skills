@@ -659,6 +659,39 @@ class RegionalQuoteTests(unittest.TestCase):
         self.assertEqual(quote["mode"], "unquoted")
         self.assertEqual(quote["total_mo"], 0.0)
 
+    def test_a_search_region_whose_sheet_step_failed_does_not_omit_search_everywhere(self):
+        sheet = lambda region, monthly: {
+            "solution": "search", "region": region, "status": "estimated",
+            "readback": {"monthly_steady_state": monthly, "annual_year1": monthly * 12, "annual_steady_state": monthly * 12},
+        }
+        failed = {"solution": "search", "region": "north", "status": "error", "error": "proxy logs failed: HTTP 502"}
+        acc = {
+            "cloud": {"summary": {}, "by_deployment": [
+                {"name": "s-east", "region": "east"}, {"name": "s-west", "region": "west"}, {"name": "s-north", "region": "north"},
+            ]},
+            "storage": {},
+            "solutions": {"by_deployment": [
+                {"name": "s-east", "solution": "search", "gb": 10}, {"name": "s-west", "solution": "search", "gb": 10},
+                {"name": "s-north", "solution": "search", "gb": 30},
+            ]},
+            "sizing": {"consolidated": {}, "estimators": {"projects": [sheet("east", 180), sheet("west", 90), failed]}},
+            "workload": {},
+        }
+        # The consolidated Search block is not the notebook's, so only the saved projects mark the sheet path.
+        by_solution = {"search": {"pricing": "Search ballpark ladders", "total_mo": 0, "total_yr": 0, "stored_gb": 50}}
+        groups = [
+            {"solution": "search", "region": "east", "stored_gb": 10, "daily_raw_gb": 0, "deployments": ["s-east"]},
+            {"solution": "search", "region": "west", "stored_gb": 10, "daily_raw_gb": 0, "deployments": ["s-west"]},
+            {"solution": "search", "region": "north", "stored_gb": 30, "daily_raw_gb": 0, "deployments": ["s-north"]},
+        ]
+        notes: list[str] = []
+        _replicate_by_region(acc, by_solution, groups, notes)
+        search = by_solution["search"]
+        self.assertEqual(search["regional_mode"], "per_region")
+        self.assertEqual(search["total_mo"], 270.0)
+        flags = {d["name"]: d.get("search_unquoted") for d in acc["solutions"]["by_deployment"]}
+        self.assertEqual(flags, {"s-east": None, "s-west": None, "s-north": True})
+
     def test_a_search_region_without_a_sheet_readback_stays_off_the_ech_side(self):
         sheet = lambda region, monthly: {
             "solution": "search", "region": region, "status": "filled",
@@ -721,12 +754,20 @@ class RegionalQuoteTests(unittest.TestCase):
 
     def test_regional_month_keeps_the_fraction_the_fleet_rounds_up(self):
         days = 12.004 * 30.416
-        acc = {"solutions": {"by_deployment": [
+        acc = {"meta": {"estimate_months": 12, "retention_month_basis": "index_average"}, "solutions": {"by_deployment": [
             {"name": "a", "solution": "observability", "platform": "ech", "gb": 10, "ecu": 0, "daily_raw_gb": 10, "retention_days": days},
         ]}}
         groups = _deployment_groups(acc, None, 1)
-        self.assertEqual(groups[0]["retention_months"], 12)   # one-year estimate
+        self.assertEqual(groups[0]["retention_months"], 12)   # the month the run recorded, not a default
         self.assertAlmostEqual(groups[0]["retention_months_measured"], 12.004, places=3)
+
+    def test_a_region_carries_no_month_when_the_run_recorded_none(self):
+        days = 12.004 * 30.416
+        deps = [{"name": "a", "solution": "observability", "platform": "ech", "gb": 10, "ecu": 0, "daily_raw_gb": 10, "retention_days": days}]
+        for meta in ({}, {"estimate_months": None}, {"estimate_months": 12, "retention_month_basis": "unascertained"}):
+            groups = _deployment_groups({"meta": meta, "solutions": {"by_deployment": deps}}, None, 1)
+            self.assertNotIn("retention_months", groups[0], meta)         # no default month stands in
+            self.assertAlmostEqual(groups[0]["retention_months_measured"], 12.004, places=3)
 
 
 class _FakeDrive:

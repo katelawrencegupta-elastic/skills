@@ -231,12 +231,16 @@ def workload_share(stored_gb: float, org_gb: float) -> float:
 
     The numerator is that project's diagnostic search store. The denominator is
     diagnostic org store, the store the telemetry actually covers. A missing org
-    store keeps the whole telemetry on the project. The result is clamped to 0–1.
+    store keeps the whole telemetry on the project. A project with no store of its own, measured against an org
+    that has some, has no share: it must not take the whole org's traffic on top of its neighbours'. The result is
+    clamped to 0–1.
     """
     stored = max(float(stored_gb or 0), 0.0)
     org = max(float(org_gb or 0), 0.0)
-    if not org or not stored:
+    if not org:
         return 1.0
+    if not stored:
+        return 0.0
     return min(max(stored / org, 0.0), 1.0)
 
 
@@ -248,7 +252,7 @@ def scale_search_workload(workload: dict, share: float) -> dict:
     for band in ("peak", "nonpeak"):
         band_row = dict(search.get(band) or {})
         if band_row.get("qps") is not None:
-            band_row["qps"] = round(float(band_row["qps"]) * factor, 4)
+            band_row["qps"] = round(float(band_row["qps"]) * factor, 10)
         if band_row:
             search[band] = band_row
     if search:

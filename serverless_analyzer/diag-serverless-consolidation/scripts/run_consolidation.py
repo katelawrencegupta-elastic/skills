@@ -17,9 +17,12 @@ The account summary stays on run_account_analysis.py --skip-diags --skip-sizing.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
+import functools
 import json
+import os
 import subprocess
 import sys
 import time
@@ -34,10 +37,10 @@ _account_root = find_skill("k360-account-analysis", HERE)
 K360_SCRIPTS = scripts_dir(_account_root)
 sys.path.insert(0, str(K360_SCRIPTS))
 
-from consolidation import apply_quote_lookback, billed_series, build_consolidation  # noqa: E402
-from diag_inputs import ESTIMATE_MONTHS  # noqa: E402
+from consolidation import apply_quote_lookback, build_consolidation as _build_consolidation  # noqa: E402
+from diag_inputs import ESTIMATE_MONTHS, written_month  # noqa: E402
 from privacy import seal_text  # noqa: E402
-from render_pdf import export_documents  # noqa: E402
+from render_pdf import export_documents, support_uplift_drivers  # noqa: E402
 from report_md import render  # noqa: E402
 from run_account_analysis import (  # noqa: E402
     _est,
@@ -50,13 +53,82 @@ from run_account_analysis import (  # noqa: E402
 )
 
 
-from constants import DIAGNOSTIC_STALE_DAYS, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
+from constants import DIAGNOSTIC_STALE_DAYS, EXCLUDED_FROM_ESTIMATE, PER_DEPLOYMENT_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
+
+
+class StageTimer:
+    """Wall-clock time for each stage of a run, in the order the stages started.
+
+    Stages nest: a row carries its `depth`, so a stage that contains others (the diagnostic quote) shows its own
+    total and its parts. Rows go to stderr as they finish, to the run manifest as `timings`, and to a table at the
+    end of the run. Timing changes nothing the quote reads.
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self._depth = 0
+
+    def reset(self) -> None:
+        self.rows.clear()
+        self._depth = 0
+
+    @contextlib.contextmanager
+    def measure(self, name: str):
+        row = {"stage": name, "depth": self._depth, "sec": None}
+        self.rows.append(row)
+        self._depth += 1
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            row["sec"] = round(time.monotonic() - began, 1)
+            print(f"TIME: {'  ' * row['depth']}{name} {row['sec']:.1f}s", file=sys.stderr, flush=True)
+
+    def table(self, elapsed: float | None = None) -> list[str]:
+        """The stages as lines, plus the time no stage accounts for."""
+        lines = [f"  {'  ' * r['depth']}{r['stage']:<{max(8, 46 - 2 * r['depth'])}} {float(r['sec'] or 0):>8.1f}s" for r in self.rows]
+        if elapsed is not None:
+            top = sum(float(r["sec"] or 0) for r in self.rows if r["depth"] == 0)
+            lines.append(f"  {'top-level stages':<46} {top:>8.1f}s")
+            lines.append(f"  {'not in any stage':<46} {max(0.0, elapsed - top):>8.1f}s")
+        return lines
+
+
+TIMER = StageTimer()
+
+
+def timed_stage_decorator(name: str):
+    return lambda fn: timed(name, fn)
+
+
+def timed(name: str, fn):
+    """`fn` wrapped so each call is one timed stage called `name`."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with TIMER.measure(name):
+            return fn(*args, **kwargs)
+    return run
+
+
+def build_consolidation(acc: dict, infra: dict | None) -> dict:
+    """`consolidation.build_consolidation`, timed. A run builds it more than once, and each build is its own row."""
+    with TIMER.measure("build_consolidation"):
+        return _build_consolidation(acc, infra)
+
+
+def _stage_label(cmd: list[str]) -> str:
+    """A readable name for a subprocess step: the script and the mode flags that say which pass it is."""
+    script = Path(str(cmd[1])).name if len(cmd) > 1 else "step"
+    modes = [c for c in cmd if c in ("--projects", "--deployment-plan", "--dedupe")]
+    return " ".join([script, *modes])
 
 
 def _run(cmd: list[str]) -> None:
     """Run one step. A template mismatch stops the whole run instead of quoting without it."""
     try:
-        _run_command(cmd)
+        with TIMER.measure(_stage_label(cmd)):
+            _run_command(cmd)
     except subprocess.CalledProcessError as exc:
         if exc.returncode == TEMPLATE_MISMATCH_EXIT:
             raise SystemExit(
@@ -86,8 +158,13 @@ def fetch_with_budget(fetch, budget_s: float = QUOTE_TELEMETRY_BUDGET_S, attempt
                 box["error"] = exc
 
         worker = threading.Thread(target=_run, daemon=True)
+        print(f"NOTE: telemetry fetch attempt {attempt} of {attempts} started (limit {int(budget_s)}s)", file=sys.stderr, flush=True)
+        began = time.monotonic()
         worker.start()
         worker.join(budget_s)
+        print(f"NOTE: telemetry fetch attempt {attempt} ended after {time.monotonic() - began:.0f}s "
+              f"({'still running, abandoned' if worker.is_alive() else 'failed' if 'error' in box else 'ok'})",
+              file=sys.stderr, flush=True)
         if worker.is_alive():
             last = TimeoutError(f"quote-window telemetry fetch exceeded {int(budget_s)}s (attempt {attempt} of {attempts})")
         elif "error" in box:
@@ -135,6 +212,7 @@ class telemetry_lock:
         return False
 
 
+@timed_stage_decorator("search: proxy-log reads")
 def fetch_proxy_workloads(read, *, lock_path: Path, budget_s: float = QUOTE_TELEMETRY_BUDGET_S,
                           grace_s: float = QUOTE_TELEMETRY_GRACE_S, attempts: int = QUOTE_TELEMETRY_ATTEMPTS):
     """Read the Search workload from the proxy logs: one run at a time on this machine, inside a time budget.
@@ -147,7 +225,9 @@ def fetch_proxy_workloads(read, *, lock_path: Path, budget_s: float = QUOTE_TELE
     def attempt() -> dict:
         return read(time.monotonic() + budget_s)
 
+    waited = time.monotonic()
     with telemetry_lock(lock_path):
+        print(f"NOTE: telemetry lock acquired after waiting {time.monotonic() - waited:.0f}s", file=sys.stderr, flush=True)
         return fetch_with_budget(attempt, budget_s=budget_s + grace_s, attempts=attempts)
 
 
@@ -195,7 +275,7 @@ def _retention_label(diagnostic: bool, retention_months: int | None, retention_d
     return "one year (12 months)"
 
 
-def method_stamp(lookback_days: int, *, diagnostic: bool = True, retention_months: int | None = 12, retention_days: int | None = None, index_average: bool = False) -> dict:
+def method_stamp(lookback_days: int, *, diagnostic: bool = True, retention_months: int | None = 12, retention_days: int | None = None, index_average: bool = False, search_per_deployment: bool = False) -> dict:
     """Which code and which rules produced this run.
 
     Two runs of one customer can only be compared when they carry the same stamp.
@@ -232,6 +312,9 @@ def method_stamp(lookback_days: int, *, diagnostic: bool = True, retention_month
         "untracked_ignored": ignored,
         "ingest_basis": "metered diagnostic bulk" if diagnostic else "K360 stored GB ÷ assumed retention",
         "ech_dollars": "k360_cost",
+        # Two quotes are comparable only when this matches: one reads each deployment's own Search traffic, the other
+        # divides its region's by store share.
+        "search_traffic": "measured per deployment" if search_per_deployment else "region, split by store share",
         "quote_window_days": int(lookback_days),
         "retention": _retention_label(diagnostic, retention_months, retention_days, index_average=index_average),
         "integrity_pass": "every check",
@@ -282,6 +365,10 @@ def preflight(args, *, network: bool = True) -> list[dict]:
                 ) if not any(env.get(alt) for alt in alts)
             ]
             row(".env", not missing, f"missing {', '.join(missing)}" if missing else f"{env_path} has the keys a run needs")
+            # Search is quoted from the service proxy request logs, so a run with Search needs them too.
+            absent = [name for name in ("PROXY_LOGS_URL", "PROXY_LOGS_API_KEY") if not (env.get(name) or os.environ.get(name))]
+            # Only an account with Search needs them, and the preflight cannot see that, so this warns (None), not fails.
+            row("Proxy logs", None if absent else True, f"missing {', '.join(absent)} in .env and the environment: Search is left unquoted without them" if absent else "PROXY_LOGS_URL and PROXY_LOGS_API_KEY are set")
 
     py = _sheets_py()
     row("Sheets venv", py.is_file(), str(py) if py.is_file() else f"missing at {py} — no estimator copy can be filled (references/setup.md)")
@@ -299,7 +386,12 @@ def preflight(args, *, network: bool = True) -> list[dict]:
             row("org report", False, f"--reuse not found: {path}")
         else:
             try:
-                daily = (json.loads(path.read_text()).get("ecu") or {}).get("daily_totals")
+                report = json.loads(path.read_text())
+                # An account JSON keeps the series at ecu.daily_totals. A raw fetch_org.py report
+                # (the file --reuse takes) keeps it as chart.days at day grain.
+                daily = (report.get("ecu") or {}).get("daily_totals")
+                if not daily and (report.get("chart") or {}).get("grain") == "day":
+                    daily = (report.get("chart") or {}).get("days")
             except Exception as exc:  # noqa: BLE001
                 row("org report", False, f"could not be read ({exc!r})")
             else:
@@ -313,6 +405,11 @@ def preflight(args, *, network: bool = True) -> list[dict]:
         row("region table", False, f"Serverless regions read {SERVERLESS_REGIONS_READ}, {age} days ago: refresh serverless_regions.py if the page added regions")
     else:
         row("region table", True, f"Serverless regions read {SERVERLESS_REGIONS_READ}, {age} days ago")
+
+    if network:
+        from serverless_regions import check_against_page
+        status, detail = check_against_page()
+        row("region page", {"match": True, "changed": False}.get(status), detail)
 
     if network and env and not getattr(args, "skip_vpn_check", False):
         try:
@@ -362,7 +459,8 @@ def run_manifest(args, acc: dict, started: float, *, preflight_rows: list[dict] 
         },
         "organization_ids": [str(i) for i in (org.get("ids") or []) if i],
         "method": meta.get("method"),
-        "draft": bool(meta.get("draft")),
+        "draft": bool(draft_reasons_of(meta, cons)),
+        "draft_reasons": draft_reasons_of(meta, cons),
         "ingest_source": sz.get("ingest_source"),
         "diagnostics_status": sz.get("diagnostics_status"),
         "preflight": preflight_rows or [],
@@ -379,6 +477,8 @@ def run_manifest(args, acc: dict, started: float, *, preflight_rows: list[dict] 
         },
         "savings": cons.get("savings"),
         "exports": sorted((acc.get("exports") or {}).keys()),
+        # Seconds per stage, in start order; `depth` 1 and up are parts of the stage above them.
+        "timings": [dict(row) for row in TIMER.rows],
     }
 
 
@@ -390,24 +490,6 @@ def quote_options_from(args) -> dict:
         "min_priced_ecu_pct": float(getattr(args, "min_priced_ecu_pct", 90.0)),
         "keep_serverless_spend": bool(getattr(args, "keep_serverless_spend", False)),
     }
-
-
-def _estimator_flags(args) -> list[str]:
-    """Flags for size_serverless.py. xlsx export is off unless --xlsx was passed."""
-    flags: list[str] = []
-    if getattr(args, "xlsx", False):
-        flags.append("--xlsx")
-    if getattr(args, "always_copy", False):
-        flags.append("--always-copy")
-    if getattr(args, "fresh", False):
-        flags.append("--fresh")
-    if getattr(args, "allow_nearest_region", False):
-        flags.append("--allow-nearest-region")
-    if getattr(args, "search_notebook", False):
-        flags.append("--search-notebook")
-    if getattr(args, "support", None):
-        flags += ["--support", str(args.support)]
-    return flags
 
 
 def _half_dollar(rate) -> bool:
@@ -522,11 +604,35 @@ def _region_matches(estimators: dict) -> list[dict]:
     return rows
 
 
+# EXCLUDED_FROM_ESTIMATE (constants.py) names the charges the ECH bill carries and the serverless estimate does not
+# price. Every brief carries it so a summary cannot state the number without them.
+
+
+def draft_reasons_of(meta: dict | None, consolidation: dict | None) -> list[str]:
+    """Why a run is a draft, in the order a reader should act on them. Empty when it is verified.
+
+    A dirty checkout, a partial run (a failed sizing step the run went on from) and a quote that fails its own
+    integrity checks are all "not verified", and the PDF and the brief say so the same way.
+    """
+    meta = meta or {}
+    reasons = []
+    if (meta.get("method") or {}).get("uncommitted_changes"):
+        reasons.append("uncommitted changes")
+    if meta.get("draft"):
+        reasons.append("partial run")
+    if meta.get("ingest_overrides"):
+        reasons.append("ingest override")
+    if ((consolidation or {}).get("integrity") or {}).get("passed") is False:
+        reasons.append("integrity failed")
+    return reasons
+
+
 def consolidation_brief(acc: dict) -> dict:
     """Quote slice for the diagnostic skill. The account-summary brief stays separate."""
     m = acc.get("meta") or {}
     sz = acc.get("sizing") or {}
     cons = acc.get("consolidation") or {}
+    draft_reasons = draft_reasons_of(m, cons)
     est_in = sz.get("estimators") if isinstance(sz.get("estimators"), dict) else {}
     estimators = {}
     for key, entry in est_in.items():
@@ -570,7 +676,8 @@ def consolidation_brief(acc: dict) -> dict:
         "ech_recent_months": cons.get("ech_recent_months"),
         "ech_recent_months_priced": _priced_months_brief(cons.get("ech_recent_months_priced")),
         "estimate_months": cons.get("estimate_months"),
-        "draft": bool(m.get("draft")),
+        "draft": bool(draft_reasons),
+        "draft_reasons": draft_reasons,
         "notes": _ordered_notes(cons, sz),
         "limits": list(((sz.get("diagnostics") or {}).get("estimation_limits")) or []),
         "region_matches": _region_matches(est_in),
@@ -594,6 +701,12 @@ def consolidation_brief(acc: dict) -> dict:
     if org_ids:
         out["organization_id"] = (m.get("org") or {}).get("id")
         out["organization_ids"] = org_ids
+    out["support_tier"] = sz.get("support_tier")
+    out["support_tier_source"] = "--support" if sz.get("support_tier_set") else (sz.get("support_tier_source") or "default")
+    out["ech_plan"] = sz.get("ech_plan")
+    out["support_uplift"] = support_uplift_drivers(((cons.get("cost_by_deployment") or {}).get("rows")) or [], sz.get("support_tier"), sz.get("ech_plan"))
+    out["search_allocation"] = cons.get("search_allocation")
+    out["excluded_from_estimate"] = list(EXCLUDED_FROM_ESTIMATE)
     power = _search_power_brief(cons.get("search_power"))
     if power:
         out["search_power"] = power
@@ -669,6 +782,18 @@ def chat_lines(brief: dict) -> list[str]:
         head.append("Warning: " + ", ".join(warnings) + ". The quote is still produced.")
     if failed:
         head.append("Failed checks: " + ", ".join(failed))
+
+    uplift = brief.get("support_uplift")
+    if isinstance(uplift, dict) and uplift.get("drivers"):
+        n = len(uplift["drivers"])
+        head.append(
+            f"Support: {uplift.get('tier')} at {int(round(float(uplift.get('pct') or 0) * 100))}% is ${float(uplift.get('uplift_mo') or 0):,.0f}/mo "
+            f"of the ${float(uplift.get('gap_mo') or 0):,.0f}/mo that {n} deployment{'s' if n != 1 else ''} cost above ECH ({brief.get('support_tier_source')})."
+            + (
+                f" The account is on {uplift['ech_plan']} on ECH, so the step up to Enterprise is ${float(uplift.get('step_up_mo') or 0):,.0f}/mo of it."
+                if uplift.get("ech_plan") and uplift.get("step_up_mo") else ""
+            )
+        )
 
     links = brief.get("links") or {}
     shown = [links.get("drive")] if links.get("drive") else []
@@ -748,10 +873,48 @@ def _written_months(diag: dict, args) -> int | None:
     `retention_month_basis` `unascertained` means no index had a retention age and no delete age was
     measured. No default month stands in for that.
     """
-    meta = diag.get("meta") or {}
-    if meta.get("retention_month_basis") == "unascertained":
-        return None
-    return int(meta.get("estimate_months") or getattr(args, "estimate_months", None) or ESTIMATE_MONTHS)
+    # `args.estimate_months` is the K360 backup's own month and never stands in for the diagnostic quote's.
+    return written_month(diag.get("meta"))
+
+
+def apply_ingest_overrides(rows: list[dict], overrides: dict[str, float]) -> list[dict]:
+    """Replace the measured bulk GB/day of the named deployments. Returns what changed, for the limit.
+
+    The bundle's mix (logs, metrics, traces) is scaled to the new total so the Observability sheet keeps its
+    split. A bundle with no mix is written as logs. The restart, short-window and fallback flags describe the
+    measured rate, so they are zeroed on an overridden row rather than left beside a figure they do not explain.
+    A name that matches no bundle stops the run and lists the names that do.
+    """
+    wanted = {name.strip().lower(): (name, gb_day) for name, gb_day in overrides.items()}
+    if len(wanted) != len(overrides):
+        raise SystemExit("ERROR: --ingest-override names the same deployment more than once (names match without regard to case).")
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        by_name.setdefault(str(row.get("name") or "").lower(), []).append(row)
+    missing = [orig for low, (orig, _gb) in wanted.items() if low not in by_name]
+    if missing:
+        known = ", ".join(sorted({str(r.get("name")) for r in rows if r.get("name")}))
+        raise SystemExit(f"ERROR: --ingest-override names no bundle: {', '.join(missing)}. Bundles: {known}")
+    shared = [orig for low, (orig, _gb) in wanted.items() if len({str(r.get("id") or id(r)).lower() for r in by_name[low]}) > 1]
+    if shared:
+        raise SystemExit(f"ERROR: --ingest-override {', '.join(shared)} names more than one bundle, and each would take the full GB/day. Name a deployment with one bundle.")
+    changed: list[dict] = []
+    for low, (orig, gb_day) in wanted.items():
+        for row in by_name[low]:
+            measured = float(row.get("bulk_gb_day") or 0)
+            mix = row.get("bulk_mix") if isinstance(row.get("bulk_mix"), dict) else {}
+            total = sum(float(v or 0) for v in mix.values())
+            if total > 0:
+                row["bulk_mix"] = {kind: round(float(v or 0) * gb_day / total, 3) for kind, v in mix.items()}
+            else:
+                row["bulk_mix"] = {"logs": round(gb_day, 3), "k8s_logs": 0.0, "metrics": 0.0, "traces": 0.0}
+            row["bulk_gb_day"] = round(gb_day, 3)
+            for flag in ("bulk_restart_gb_day", "bulk_short_window_gb_day", "bulk_fallback_gb_day"):
+                if flag in row:
+                    row[flag] = 0.0
+            row["ingest_override_gb_day"] = round(gb_day, 3)
+            changed.append({"name": row.get("name"), "measured_gb_day": round(measured, 3), "override_gb_day": round(gb_day, 3)})
+    return changed
 
 
 def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args) -> dict | None:
@@ -830,7 +993,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
             errors = []
             for oid in org_ids:
                 try:
-                    pulled = pull_diagnostics(env, oid, out_dir, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
+                    pulled = timed(f"diagnostics: pull {oid}", pull_diagnostics)(env, oid, out_dir, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
                     download_failed.extend(
                         {"name": r.get("name"), "id": r.get("id"), "error": r.get("error"), "attempts": r.get("attempts")}
                         for r in pulled if r.get("result") == "error"
@@ -844,6 +1007,11 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
                     f"ERROR: {len(download_failed)} diagnostic download(s) failed after retries: {names}. "
                     "Rerun to collect them, or pass --allow-missing-diags to quote without them."
                 )
+            if errors and not getattr(args, "allow_missing_diags", False):
+                raise SystemExit(
+                    f"ERROR: the diagnostic pull failed: {'; '.join(errors)}. Deployments with no bundle on disk would be "
+                    "left out of the quote. Rerun, or pass --allow-missing-diags to quote what is already on disk."
+                )
             if errors and not any(out_dir.glob("*.zip")):
                 sz["diagnostics_status"] = "; ".join(errors)
                 return None
@@ -855,16 +1023,18 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     captured = datetime.fromtimestamp(max(p.stat().st_mtime for p in zips), timezone.utc)
     # Bundles from --diags-dir, or any zips already on disk, are never compared with the billing window
     # unless the VPN branch above already said so. A bundle is a snapshot: months-old ones price an old fleet.
-    age_days = (datetime.now(timezone.utc) - captured).days
-    if age_days > DIAGNOSTIC_STALE_DAYS and not any(p["code"] == "stale_diagnostic_bundles" for p in pending):
+    now_utc = datetime.now(timezone.utc)
+    ages = {p.name: (now_utc - datetime.fromtimestamp(p.stat().st_mtime, timezone.utc)).days for p in zips}
+    old = {name: age for name, age in ages.items() if age > DIAGNOSTIC_STALE_DAYS}
+    if old and not any(p["code"] == "stale_diagnostic_bundles" for p in pending):
         stage(
             "stale_diagnostic_bundles",
-            f"the newest diagnostic zip in {out_dir} was written {age_days} days ago (more than {DIAGNOSTIC_STALE_DAYS}), "
-            "so the quote measures the fleet as it was then, against a current billing window. "
-            "A copied or re-downloaded zip carries a newer date than its capture.",
+            f"{len(old)} of {len(zips)} diagnostic zips in {out_dir} were written more than {DIAGNOSTIC_STALE_DAYS} days ago "
+            f"(the oldest {max(old.values())} days: {', '.join(sorted(old)[:4])}), so the quote measures those deployments as they "
+            "were then, against a current billing window. A copied or re-downloaded zip carries a newer date than its capture.",
         )
     try:
-        rows = parse_diagnostics(out_dir, captured=captured, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
+        rows = timed("diagnostics: parse bundles", parse_diagnostics)(out_dir, captured=captured, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
     except Exception as ex:
         print(f"WARN: diagnostic parse failed ({ex!r})", file=sys.stderr)
         sz["diagnostics_status"] = f"diagnostic parse failed ({ex!r})"
@@ -872,6 +1042,26 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     if not rows:
         sz["diagnostics_status"] = "no diagnostic rows"
         return None
+    read_ids = {str(r.get("id") or "").lower() for r in rows}
+    excluded_ids = {str(i).lower() for i in (getattr(args, "exclude_ids", None) or [])}
+    unreadable = sorted(
+        p.name for p in zips
+        if p.stem.split("__")[-1].lower() not in read_ids | excluded_ids
+    )
+    if unreadable:
+        stage(
+            "diagnostic_bundle_unreadable",
+            f"{len(unreadable)} diagnostic zip(s) could not be read and are not in the quote: {', '.join(unreadable[:6])}. "
+            "Their deployments are counted as having no bundle. Capture them again.",
+        )
+    overridden = apply_ingest_overrides(rows, getattr(args, "ingest_overrides", None) or {})
+    if overridden:
+        stage(
+            "ingest_override",
+            "bulk ingest was set by hand, not measured, for " + "; ".join(
+                f"{r['name']} {r['measured_gb_day']:g} -> {r['override_gb_day']:g} GB/day" for r in overridden
+            ) + ". This quote is a sensitivity case.",
+        )
     admin_names = None
     try:
         from admin_diags import admin_base, list_deployments
@@ -879,7 +1069,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         key = env.get("FOUND_ADMIN_API_KEY")
         names: set[str] = set()
         for oid in org_ids:
-            names.update(str(x.get("name")) for x in list_deployments(base, key, oid) if x.get("name"))
+            names.update(str(x.get("name")) for x in timed("diagnostics: admin deployment list", list_deployments)(base, key, oid) if x.get("name"))
         admin_names = names or None
     except Exception as ex:
         stage(
@@ -889,7 +1079,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
             "understated by any deployment that no longer exists.",
         )
     options = quote_options_from(args)
-    diag = apply_diagnostics(
+    diag = timed("diagnostics: join bundles to billing", apply_diagnostics)(
         acc, rows, admin_names,
         unmeasured=options["unmeasured"],
     )
@@ -902,11 +1092,14 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     for row in pending:
         note_limit(diag, **row)
     diag["sizing"]["quote_options"] = options
+    if overridden:
+        diag.setdefault("meta", {})["ingest_overrides"] = overridden
     diag.setdefault("meta", {})["method"] = method_stamp(
         args.lookback_days,
         retention_months=_written_months(diag, args),
         retention_days=(diag.get("meta") or {}).get("retention_days"),
         index_average=bool((diag.get("meta") or {}).get("retention_index_count")),
+        search_per_deployment=bool(getattr(args, "search_per_deployment", False)),
     )
     if download_failed:
         diag["sizing"].setdefault("diagnostics", {})["download_failed"] = download_failed
@@ -922,20 +1115,41 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     # different billing window.
     try:
         # Search traffic is read from the service proxy request logs for each region's own Search deployments,
-        # and ingest from the diagnostic bundles, so no workload is scaled by a store share.
+        # and ingest from the diagnostic bundles. A project that holds part of a region takes its store share of
+        # the regional rate (search_inputs.project_inputs); the allocation is recorded and reported.
         import search_inputs
 
         base, key = search_inputs.settings(env)
+        # Each region gets its own budget, so one slow region cannot leave the next ones unread. The whole
+        # read's budget is that many budgets, and fetch_with_budget's backstop follows it.
+        region_rows = search_inputs.search_region_rows(diag)
+        regions_to_read = max(1, len(region_rows))
+        per_deployment = bool(getattr(args, "search_per_deployment", False))
+        # Each deployment of a region with two or more Search deployments gets a read of its own on top.
+        deployments_to_read = sum(len(r.get("deps") or {}) for r in region_rows.values() if len(r.get("deps") or {}) >= 2) if per_deployment else 0
         fetched = fetch_proxy_workloads(
             lambda deadline: search_inputs.regional_workloads(
-                diag, base, key, days=int(getattr(args, "proxy_days", 7) or 7), deadline=deadline,
+                diag, base, key, days=int(getattr(args, "proxy_days", 7)), deadline=deadline,
+                region_budget_s=QUOTE_TELEMETRY_BUDGET_S,
+                cache_dir=folder.parent / ".proxy_cache", use_cache=not args.fresh,
+                per_deployment=per_deployment, deployment_budget_s=PER_DEPLOYMENT_TELEMETRY_BUDGET_S,
             ),
             lock_path=folder.parent / ".telemetry.lock",
+            budget_s=QUOTE_TELEMETRY_BUDGET_S * regions_to_read + PER_DEPLOYMENT_TELEMETRY_BUDGET_S * deployments_to_read,
         )
+        cached = sum(int(b.get("cached_days") or 0) for b in (fetched.get("regions") or {}).values())
+        if cached:
+            print(f"NOTE: {cached} Search proxy-log day(s) came from the cache of an earlier run (--fresh re-reads them).", file=sys.stderr)
         diag["workload"] = fetched
         (diag.get("sizing") or {}).get("consolidated", {}).setdefault("search", {})["workload"] = diag["workload"]
         for region, why in (fetched.get("errors") or {}).items():
             note_limit(diag, "search_proxy_workload_missing", f"Search in {region} was left unquoted: {why}")
+        for region, detail in search_inputs.ingest_basis_limits(fetched):
+            note_limit(diag, "search_docs_rate_from_stored_size", detail, severity="medium")
+        for region, detail in search_inputs.peak_window_limits(fetched):
+            note_limit(diag, "search_nonpeak_exceeds_peak", detail, severity="low")
+        for region, detail in search_inputs.approximate_peak_limits(fetched):
+            note_limit(diag, "search_peak_qps_approximate", detail, severity="medium")
         for region, block in (fetched.get("regions") or {}).items():
             if (block.get("ingest") or {}).get("ingest_unmeasured"):
                 note_limit(
@@ -972,6 +1186,8 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
     if getattr(args, "support", None):
         # Every size_serverless step reuses `extra`, so the tier is written to each estimator copy.
         extra += ["--support", str(args.support)]
+    if getattr(args, "allow_nearest_region", False):
+        extra.append("--allow-nearest-region")
     if py.is_file():
         cmd = [str(py), str(HERE / "size_serverless.py"), "--account-json", str(diag_path), *extra]
         if args.xlsx:
@@ -1013,6 +1229,9 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
                 raise SystemExit(2) from e
             warn(diag, "regional_sizing_failed", f"per-region sizing failed ({e}), so each region is a stored-GB share of one fleet read-back instead of its own. The document is a draft.")
             diag.setdefault("meta", {})["draft"] = True
+            # The deployment-plan step below reads the account back from disk, so the limit and the draft flag
+            # have to be on disk first or that reload drops them.
+            seal_text(diag_path, json.dumps(diag, indent=2))
     if sizing_ran and py.is_file() and not (diag.get("consolidation") or {}).get("error"):
         if not args.skip_deployment_plan:
             plan_cmd = [str(py), str(HERE / "size_serverless.py"), "--account-json", str(diag_path), "--deployment-plan", *extra]
@@ -1050,10 +1269,14 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
 
 def main() -> None:
     started = time.time()
+    TIMER.reset()
     args = parse_args(description=__doc__)
     from diag_inputs import whole_months
     from constants import DAYS_PER_MONTH
-    if getattr(args, "retention_days", None):
+    proxy_days = getattr(args, "proxy_days", None)
+    if proxy_days is not None and not 1 <= int(proxy_days) <= 90:
+        raise SystemExit("--proxy-days must be from 1 to 90")
+    if getattr(args, "retention_days", None) is not None:
         if not 1 <= int(args.retention_days) <= 1095:
             raise SystemExit("--retention-days must be from 1 to 1095")
         args.estimate_months = whole_months(int(args.retention_days) / DAYS_PER_MONTH)
@@ -1098,7 +1321,7 @@ def main() -> None:
         print("NOTE: --keep-serverless-spend has no effect with --ech-scope priced; only priced deployments are compared.", file=sys.stderr)
     # A consolidation run leaves stack-monitoring clusters out. The account summary does not.
     args.auto_exclude_monitoring = not getattr(args, "keep_monitoring", False)
-    acc, infra, folder, env, acc_path = prepare_account(args)
+    acc, infra, folder, env, acc_path = timed("account: fetch and prepare", prepare_account)(args)
     # Until a diagnostic quote replaces it, this account is the K360 backup.
     acc.setdefault("meta", {})["method"] = method_stamp(args.lookback_days, diagnostic=False)
     acc.setdefault("sizing", {})["quote_options"] = quote_options_from(args)
@@ -1113,13 +1336,22 @@ def main() -> None:
         )
     # 4. Diagnostics are the default ingest. K360 stored-GB ÷ retention is the backup.
     diag_acc = None
+    diag_failed = False
     if acc["sizing"]["triggered"] and not args.skip_diags:
         try:
-            diag_acc = _diagnostics_document(acc, infra, folder, env, args)
+            diag_acc = timed("diagnostic quote (all its stages)", _diagnostics_document)(acc, infra, folder, env, args)
         except Exception as ex:
             warn(acc, "diagnostics_unavailable", f"the diagnostic consolidation failed ({ex!r}). No measured quote was produced.")
             acc["sizing"]["diagnostics_status"] = f"diagnostics consolidation failed ({ex!r})"
             diag_acc = None
+            diag_failed = True
+    if not args.skip_diags and not diag_failed:
+        if not acc["sizing"]["triggered"]:
+            warn(acc, "sizing_not_triggered", "ECH is not above the sizing threshold of the account, so no Serverless quote was produced. "
+                 "Run run_account_analysis.py --force-sizing to quote it anyway.", "medium")
+        elif diag_acc is None:
+            why = acc["sizing"].get("diagnostics_status") or "no reason was recorded"
+            warn(acc, "diagnostics_unavailable", f"no measured quote was produced: {why}. This run carries the account report only.")
     seal_text(acc_path, json.dumps(acc, indent=2))
 
     k360_for_pdf = None
@@ -1131,6 +1363,11 @@ def main() -> None:
         apply_quote_lookback(acc, args.lookback_days)
         backup = diag_acc is not None
         extra = ["--name-suffix", "from_k360", "--sizing-json", "sizing_from_k360.json"] if backup else []
+        # The backup is compared with the diagnostic quote, so it carries the same support tier and region switch.
+        if getattr(args, "support", None):
+            extra += ["--support", str(args.support)]
+        if getattr(args, "allow_nearest_region", False):
+            extra.append("--allow-nearest-region")
         sizing_ran = False
         py = _sheets_py()
         if not py.is_file():
@@ -1211,6 +1448,9 @@ def main() -> None:
             (acc.get("consolidation") or {}).setdefault("notes", []).insert(0, note)
         k360_for_pdf = copy.deepcopy(acc)
 
+    if diag_acc is not None and (diag_acc.get("consolidation") or {}).get("error"):
+        warn(acc, "consolidation_failed", f"the diagnostic consolidation was not built ({diag_acc['consolidation']['error']}), so this run has no consolidation quote. The account report is all it carries.")
+        acc.setdefault("meta", {})["draft"] = True
     if diag_acc is not None and not (diag_acc.get("consolidation") or {}).get("error"):
         dsz = diag_acc.get("sizing") or {}
         sz = acc.setdefault("sizing", {})
@@ -1227,6 +1467,11 @@ def main() -> None:
         _apply_diagnostic_report_view(acc, diag_acc)
         acc["consolidation"] = diag_acc.get("consolidation")
         acc.setdefault("meta", {})["method"] = (diag_acc.get("meta") or {}).get("method")
+        # The brief and the PDF read their draft reasons from this account, not from the diagnostic one.
+        # A partial run's limit is already on the diagnostic account. Only the flag is carried here.
+        acc["meta"]["draft"] = bool((diag_acc.get("meta") or {}).get("draft") or acc["meta"].get("draft"))
+        if (diag_acc.get("meta") or {}).get("ingest_overrides"):
+            acc["meta"]["ingest_overrides"] = diag_acc["meta"]["ingest_overrides"]
         # The account now carries the diagnostic quote, so it carries that quote's window figures too.
         for key in ("quote_lookback_requested", "quote_lookback_days", "quote_daily_avg", "quote_monthly_ecu", "quote_usage_factor", "quote_ingest_factor"):
             if key in (diag_acc.get("ecu") or {}):
@@ -1251,7 +1496,7 @@ def main() -> None:
     # 5. report
     run_key = acc["meta"]["run_key"]
     report_path = folder / f"{run_key}_account_report.md"
-    seal_text(report_path, render(acc))
+    seal_text(report_path, timed("report: markdown", render)(acc))
 
     # 6. PDF export. Every finished scenario is printed on one Chrome pool.
     if not args.skip_pdf:
@@ -1263,7 +1508,10 @@ def main() -> None:
                 ])
             else:
                 jobs = quote_pdf_jobs(acc, None, [])
-            acc["exports"] = export_documents(jobs, folder)
+            acc["exports"] = timed("pdf: render and export", export_documents)(jobs, folder)
+            for kind, e in acc["exports"].items():
+                if isinstance(e, dict) and e.get("error") and not e.get("pdf"):
+                    warn(acc, "pdf_export_failed", f"the {kind} PDF was not written ({e['error']}). Any PDF of that name on disk or in Drive is from an earlier run.", "medium")
             for kind, e in acc["exports"].items():
                 if isinstance(e, dict) and e.get("pdf"):
                     print(f"{kind} PDF → {e['pdf']}", flush=True)
@@ -1304,6 +1552,9 @@ def main() -> None:
         "ingest_source": brief.get("ingest_source"),
         "k360_ingest": brief.get("k360_ingest"),
     }, separators=(",", ":")))
+    print("TIMINGS (seconds)", file=sys.stderr)
+    for line in TIMER.table(time.time() - started):
+        print(line, file=sys.stderr)
     manifest_path = folder / f"{run_key}_run.json"
     seal_text(manifest_path, json.dumps(run_manifest(args, acc, started, preflight_rows=checks), indent=2))
     print(f"brief {printed}", flush=True)

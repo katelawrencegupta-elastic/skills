@@ -24,10 +24,53 @@ import json
 import re
 from pathlib import Path
 
-from diag_inputs import ESTIMATE_MONTHS, index_retention_basis, index_retention_months, written_retention_months
+from diag_inputs import index_retention_basis, index_retention_months, retention_applies, whole_months, written_month, written_retention_months
 
-from constants import DAYS_PER_MONTH, RETENTION_UNAGED_MAX_SHARE
+from constants import DAYS_PER_MONTH, RETENTION_SKEW_MIN_MONTHS, RETENTION_SKEW_MIN_RATIO, RETENTION_UNAGED_MAX_SHARE
 from serverless_regions import is_us_region, serverless_supports, us_alternative
+
+
+def _bundle_key(row: dict) -> str:
+    """What identifies a bundle: its deployment id, else its name. Two bundles can share a name."""
+    return str(row.get("id") or row.get("name") or "")
+
+
+def _bundle_age(row: dict) -> tuple[float, float]:
+    """(file modified time, bulk): the newer bundle wins, and between equals the one that measured more."""
+    try:
+        mtime = Path(str(row.get("file"))).stat().st_mtime if row.get("file") else 0.0
+    except OSError:
+        mtime = 0.0
+    return mtime, float(row.get("bulk_gb_day") or 0)
+
+
+def one_bundle_per_deployment(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(rows, superseded): one bundle per deployment id. A deployment with two bundles is read on its newest.
+
+    The rows arrive sorted by bulk, so a plain dict keyed on the id would keep the smallest bulk and report the
+    other as used. The bundle left out is named so the quote can say which one it did not read.
+    """
+    best: dict[str, dict] = {}
+    for row in rows:
+        key = str(row.get("id") or "").lower()
+        if not key:
+            continue
+        if key not in best or _bundle_age(row) > _bundle_age(best[key]):
+            best[key] = row
+    kept, superseded = [], []
+    for row in rows:
+        key = str(row.get("id") or "").lower()
+        if key and best[key] is not row:
+            superseded.append({"name": row.get("name"), "id": row.get("id"), "file": Path(str(row.get("file") or "")).name or None,
+                               "bulk_gb_day": row.get("bulk_gb_day"), "kept": Path(str(best[key].get("file") or "")).name or None})
+        else:
+            kept.append(row)
+    return kept, superseded
+
+
+def _base_name(name: str) -> str:
+    """A deployment name without the ` [id8]` suffix the org report adds when two deployments share a name."""
+    return re.sub(r"\s*\[[0-9a-fA-F]{6,}\]\s*$", "", str(name or ""))
 
 
 def _norm(name: str) -> str:
@@ -47,6 +90,39 @@ def repeated_names(names) -> list[str]:
             seen.setdefault(_norm(name), []).append(str(name))
     return sorted({group[0] for group in seen.values() if len(group) > 1})
 
+
+
+def retention_skew(rows: list[dict], store_days: float | None) -> dict | None:
+    """The store-weighted age against the age weighted by each Observability or Security deployment's bulk.
+
+    Ingest x months is what the estimator prices, so the ingest-weighted age is the month that fits it, and the
+    store-weighted age is never below it. A small long-retention deployment beside a large short-retention one
+    pulls the written month well above it. Returns the two ages and months when the gap passes the thresholds,
+    else None. Only the spread across deployments shows: each row carries one store-weighted age, so skew among
+    one deployment's own indexes is out of sight.
+    """
+    if not store_days or store_days <= 0:
+        return None
+    weight = weighted = 0.0
+    for row in rows:
+        if str(row.get("solution") or "search") == "search":
+            continue
+        days = _measured_days(row.get("retention_days"))
+        try:
+            rate = abs(float(row.get("daily_raw_gb") or 0))
+        except (TypeError, ValueError):
+            rate = 0.0
+        if days is None or rate <= 0:
+            continue
+        weight += rate
+        weighted += rate * days
+    if weight <= 0:
+        return None
+    bulk_days = weighted / weight
+    store_months, bulk_months = whole_months(store_days / DAYS_PER_MONTH), whole_months(bulk_days / DAYS_PER_MONTH)
+    if store_months - bulk_months < RETENTION_SKEW_MIN_MONTHS or store_days < RETENTION_SKEW_MIN_RATIO * bulk_days:
+        return None
+    return {"store_days": round(store_days, 1), "bulk_days": round(bulk_days, 1), "store_months": store_months, "bulk_months": bulk_months}
 
 
 def _measured_days(value) -> float | None:
@@ -134,9 +210,14 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
     active_info = (out.get("deployments") or {}).get("active") or {}
     use_active = bool(active_info.get("month")) and bool(active_info.get("names"))
     ech = _ech_rows(out)
+    # A retention month is used only by an Observability or Security sheet. With none, its notes would describe a
+    # number nothing priced reads.
+    retention_note = clamped_notes.append if retention_applies(ech) else (lambda _message: None)
     totals = (out.get("solutions") or {}).get("totals") or {}
     explicit_days = (out.get("meta") or {}).get("retention_days")
-    index_months = None if explicit_days else index_retention_months(ech)
+    # Only an Observability or Security sheet reads the month, so a Search deployment's ILM ages do not set it.
+    ret_rows = [d for d in ech if (d.get("solution") or "search") != "search"]
+    index_months = None if explicit_days else index_retention_months(ret_rows)
     fallback_months = None
     if explicit_days:
         out.setdefault("meta", {})["retention_month_basis"] = "retention_days"
@@ -147,14 +228,14 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
         # ascertained at all there is no month: none is invented, `estimate_months` is None, and an
         # Observability or Security sheet with bulk is not filled.
         fallback_months, basis = written_retention_months(
-            [{"retention_days": d.get("retention_days"), "daily_raw_gb": d.get("daily_raw_gb")} for d in ech]
+            [{"retention_days": d.get("retention_days"), "daily_raw_gb": d.get("daily_raw_gb")} for d in ret_rows]
         )
         meta = out.setdefault("meta", {})
         meta["estimate_months"] = fallback_months
         meta["retention_month_basis"] = basis
     if index_months is not None:
-        count = sum(int(d.get("retention_index_count") or 0) for d in ech)
-        days, weighting, legacy = index_retention_basis(ech)
+        count = sum(int(d.get("retention_index_count") or 0) for d in ret_rows)
+        days, weighting, legacy = index_retention_basis(ret_rows)
         days = days or 0.0
         meta = out.setdefault("meta", {})
         meta["estimate_months"] = index_months
@@ -163,7 +244,7 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
         meta["retention_index_weighting"] = weighting
         unit = "month" if index_months == 1 else "months"
         if weighting == "store_weighted":
-            clamped_notes.append(
+            retention_note(
                 f"Store-weighted retention across {count:,} indexes is {days:.1f} days. The estimate prices {index_months} {unit}."
             )
         else:
@@ -171,7 +252,7 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
                 f"{legacy} bundle{'s' if legacy != 1 else ''} had no store weights"
                 if legacy else "no index had local primary store to weight by"
             )
-            clamped_notes.append(
+            retention_note(
                 f"Retention is the plain mean across {count:,} indexes, {days:.1f} days, because {why}. "
                 f"It is not store-weighted. The estimate prices {index_months} {unit}."
             )
@@ -190,14 +271,17 @@ def _rollup_solutions(out: dict, clamped_notes: list[str]) -> None:
         measured = (weighted / weight_bulk / DAYS_PER_MONTH) if weight_bulk else None
         # Index average, rounded up, unless --retention-days named a month. With no index age, no month.
         if explicit_days:
-            written_months = int((out.get("meta") or {}).get("estimate_months") or ESTIMATE_MONTHS)
+            written_months = written_month(out.get("meta"))
+            if written_months is None:
+                # --retention-days names the month: the named age, kept as a whole month.
+                written_months = whole_months(float(explicit_days) / DAYS_PER_MONTH)
         elif index_months is not None:
             written_months = index_months
         else:
             written_months = fallback_months
         written = written_months if daily != 0 else None
         if index_months is None and measured is not None and written_months is not None and abs(written_months - measured) > 0.05:
-            clamped_notes.append(f"{sol} retention measures {measured:.1f} months. The estimate prices {written_months} months.")
+            retention_note(f"{sol} retention measures {measured:.1f} months. The estimate prices {written_months} months.")
         blk["deployments"] = len(group)
         # Deployments that were actually sized: a matched bundle, or priced from K360 on request.
         blk["sized_deployments"] = sum(1 for d in group if d.get("ingest_source") == "diagnostics")
@@ -276,14 +360,27 @@ def apply_diagnostics(
         raise ValueError(f"unmeasured must be one of {', '.join(UNMEASURED_MODES)}")
     admin_norm = None if admin_names is None else {_norm(n) for n in admin_names}
     out = copy.deepcopy(acc)
+    rows, superseded = one_bundle_per_deployment(rows)
     by_exact = {r["name"]: r for r in rows if r.get("name")}
     by_norm = {_norm(r["name"]): r for r in rows if r.get("name")}
+    by_id = {str(r["id"]).lower(): r for r in rows if r.get("id")}
+    # A bundle that carries no id can only be matched on its name.
+    no_id = [r for r in rows if r.get("name") and not r.get("id")]
+    no_id_exact = {r["name"]: r for r in no_id}
+    no_id_norm = {_norm(r["name"]): r for r in no_id}
     used: set[str] = set()
 
-    def match(name: str) -> dict | None:
-        hit = by_exact.get(name) or by_norm.get(_norm(name))
-        if hit and hit.get("name"):
-            used.add(hit["name"])
+    def match(name: str, dep_id: str | None = None) -> dict | None:
+        """The bundle of a deployment: on its id when the report carries one, else on its name.
+
+        A name is not unique, so with an id a bundle of the same name and another id is another deployment's.
+        """
+        if dep_id:
+            hit = by_id.get(str(dep_id).lower()) or no_id_exact.get(name) or no_id_norm.get(_norm(name))
+        else:
+            hit = by_exact.get(name) or by_norm.get(_norm(name))
+        if hit and _bundle_key(hit):
+            used.add(_bundle_key(hit))
         return hit
 
     sz = out.setdefault("sizing", {})
@@ -297,11 +394,29 @@ def apply_diagnostics(
     dropped_gb = 0.0
     snapshot_gb = 0.0
     no_age: list[dict] = []  # bulk with no measured retention
+    # A Search deployment's retention age never sets the month, so the retention warnings leave its bundle out.
+    search_keys: set[str] = set()
     unrated_rows: list[dict] = []
     unrated_known = False
     active_info = (out.get("deployments") or {}).get("active") or {}
     active_names = set(active_info.get("names") or [])
     use_active = bool(active_info.get("month")) and bool(active_names)
+    # Billing that names no region (no `Cloud-*` capacity SKU) leaves the region null. The bundle's nodes
+    # report their availability zone, so a deployment with a provider and no region takes the bundle's.
+    for cloud_row in (out.get("cloud") or {}).get("by_deployment") or []:
+        if cloud_row.get("region") or not cloud_row.get("name"):
+            continue
+        hit = match(cloud_row["name"], cloud_row.get("id"))
+        found = (hit or {}).get("cloud_region")
+        if found:
+            cloud_row["region"] = found
+            cloud_row["region_source"] = "diagnostic_bundle"
+            if not cloud_row.get("provider"):
+                cloud_row["provider"] = (out.get("cloud") or {}).get("summary", {}).get("provider")
+    cloud_regions = {r.get("region") for r in (out.get("cloud") or {}).get("by_deployment") or [] if r.get("region")}
+    summary = (out.get("cloud") or {}).get("summary")
+    if isinstance(summary, dict) and not summary.get("region") and len(cloud_regions) == 1:
+        summary["region"] = next(iter(cloud_regions))
     region_by_name = {
         d.get("name"): (d.get("provider"), d.get("region"))
         for d in ((out.get("cloud") or {}).get("by_deployment") or [])
@@ -310,6 +425,7 @@ def apply_diagnostics(
     unsupported_region: list[dict] = []
     region_swaps: list[dict] = []
     region_bundles: list[str] = []
+    skipped_keys: set[str] = set()      # the bundles of inactive and unsupported-region deployments, by id else name
     for dep in (out.get("solutions") or {}).get("by_deployment") or []:
         if dep.get("platform") == "serverless":
             continue
@@ -329,9 +445,10 @@ def apply_diagnostics(
             elif serverless_supports(prov, reg) is False:
                 # Elastic Cloud Serverless is not offered in this region. The workload stays on ECH:
                 # no ingest and no stored GB go to the estimators, and the ECH bill is not compared.
-                hit = match(name)
+                hit = match(name, dep.get("id"))
                 if hit:
                     region_bundles.append(hit["name"])
+                    skipped_keys.add(_bundle_key(hit))
                 dep["k360_gb"] = dep.get("gb")
                 dep["gb"] = 0.0
                 dep["daily_raw_gb"] = 0.0
@@ -350,9 +467,10 @@ def apply_diagnostics(
         if use_active and name not in active_names:
             inactive += 1
             dropped_gb += float(dep.get("gb") or 0)
-            hit = match(name)
+            hit = match(name, dep.get("id"))
             if hit:
                 inactive_bundles.append(hit["name"])
+                skipped_keys.add(_bundle_key(hit))
             dep["gb"] = 0.0
             dep["daily_raw_gb"] = 0.0
             dep["retention_days"] = 0
@@ -366,7 +484,7 @@ def apply_diagnostics(
                 "region": "cloud_tracker_infrastructure",
             }
             continue
-        hit = match(name)
+        hit = match(name, dep.get("id"))
         if hit:
             matched += 1
             dep["gb"] = round(float(hit.get("store_gb") or 0), 2)
@@ -376,6 +494,8 @@ def apply_diagnostics(
             dep["deployment_id"] = hit.get("id")
             dep["store_bytes"] = int(hit.get("store_bytes") or 0)
             dep["docs_count"] = int(hit.get("docs_count") or 0)
+            dep["bulk_counter_bytes"] = int(hit.get("bulk_counter_bytes") or 0)
+            dep["indexed_docs"] = int(hit.get("indexed_docs") or 0)
             dep.pop("compression_ratio", None)
             dep.pop("compressioncalc_accounted_for", None)
             snapshot_gb += float(hit.get("snapshot_gb") or 0)
@@ -411,7 +531,7 @@ def apply_diagnostics(
             if days is None:
                 dep["retention_unmeasured"] = True
                 dep["retention_days"] = None
-                if float(hit.get("bulk_gb_day") or 0) > 0:
+                if float(hit.get("bulk_gb_day") or 0) > 0 and (dep.get("solution") or "search") != "search":
                     no_age.append({
                         "name": dep.get("name"),
                         "bulk_gb_day": round(float(hit.get("bulk_gb_day") or 0), 3),
@@ -445,11 +565,13 @@ def apply_diagnostics(
                 "solution": "cloud_tracker_classification",
             }
             dep["diag_id"] = hit.get("id")
+            if (dep.get("solution") or "search") == "search":
+                search_keys.add(_bundle_key(hit))
             up = hit.get("uptime_days_min")
             dep["uptime_days_min"] = up
             if up is not None and float(up) < 2:
                 short.append({"name": dep["name"], "uptime_days": up})
-        elif admin_norm is not None and _norm(name) not in admin_norm:
+        elif admin_norm is not None and _norm(_base_name(name)) not in admin_norm:
             if name:
                 decommissioned_names.append(name)
             dep["k360_gb"] = dep.get("gb")
@@ -517,14 +639,14 @@ def apply_diagnostics(
         if src and src.get("ingest_source") == "diagnostics":
             row["data_stored_gb"] = src.get("gb")
             row["field_sources"]["data_stored_gb"] = "diagnostics"
-    unmatched_diags = [r.get("name") for r in rows if r.get("name") not in used]
-    skipped_bundles = set(inactive_bundles) | set(region_bundles)
-    _known = [(float(r.get("store_gb") or 0), r.get("retention_known_share")) for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles]
+    unmatched_diags = [r.get("name") for r in rows if _bundle_key(r) not in used]
+    skipped_bundles = skipped_keys
+    _known = [(float(r.get("store_gb") or 0), r.get("retention_known_share")) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles and _bundle_key(r) not in search_keys]
     _store = sum(gb for gb, _share in _known)
     unaged_share = None
     if _store > 0 and all(share is not None for _gb, share in _known):
         unaged_share = round(sum(gb * (1.0 - float(share)) for gb, share in _known) / _store, 4)
-    active_rows = [r for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles]
+    active_rows = [r for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles]
     # Every row with store that has no retention age, including a `policy` row that stayed inside
     # the threshold. Counting it as policy-aged must not hide the store the average leaves out.
     unaged_retention_rows = [
@@ -535,8 +657,8 @@ def apply_diagnostics(
             "within_threshold": r.get("retention_basis") == "policy",
         }
         for r in active_rows
-        if r.get("retention_basis") == "partial"
-        or float(r.get("retention_unaged_share") or 0) > 0
+        if _bundle_key(r) not in search_keys
+        and (r.get("retention_basis") == "partial" or float(r.get("retention_unaged_share") or 0) > 0)
     ]
     bulk_sum = sum(float(r.get("bulk_gb_day") or 0) for r in active_rows)
     active_store = sum(float(r.get("store_gb") or 0) for r in active_rows)
@@ -573,7 +695,7 @@ def apply_diagnostics(
         "unmatched_diagnostics": unmatched_diags[:12],
         "short_uptime": short,
         "bulk_gb_day": round(bulk_sum, 2),
-        "store_gb": round(sum(float(r.get("store_gb") or 0) for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles), 2),
+        "store_gb": round(sum(float(r.get("store_gb") or 0) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles), 2),
         "snapshot_gb": round(snapshot_gb, 2),
         "retention_unmeasured": no_age,
         "retention_unaged": unaged_retention_rows[:12],
@@ -642,10 +764,27 @@ def apply_diagnostics(
         ],
     }
     limitations = []
-    duplicate_names = sorted(set(repeated_names(r.get("name") for r in rows)) | set(repeated_names(
-        d.get("name") for d in (out.get("solutions") or {}).get("by_deployment") or []
+    ech_deployments = [
+        d for d in (out.get("solutions") or {}).get("by_deployment") or []
         if isinstance(d, dict) and d.get("platform") != "serverless"
-    )))
+    ]
+    # With a deployment id on every deployment a bundle is matched on the id, so two bundles that share a name are
+    # two deployments and not a collision. The deployment names are labels made unique from the id.
+    ids_known = bool(ech_deployments) and all(d.get("id") for d in ech_deployments)
+    duplicate_names = sorted(
+        set(repeated_names(d.get("name") for d in ech_deployments))
+        | (set() if ids_known else set(repeated_names(r.get("name") for r in rows)))
+    )
+    if ech_deployments and not any(d.get("id") for d in ech_deployments):
+        limitations.append({
+            "code": "deployment_key_is_name",
+            "detail": (
+                "The org report this run reused was grouped on the deployment name, not the deployment id, so two "
+                "deployments that share a name are one series in it and cannot be told apart here. Re-fetch the org "
+                "report to key every deployment on its id."
+            ),
+            "severity": "medium",
+        })
     if duplicate_names:
         limitations.append({
             "code": "duplicate_deployment_names", "count": len(duplicate_names), "names": duplicate_names[:12],
@@ -657,11 +796,13 @@ def apply_diagnostics(
             ),
             "severity": "high",
         })
+    # Retention limits and notes describe the month an Observability or Security sheet is written at.
+    retention_ok = retention_applies(ech_deployments)
     if fallback:
         limitations.append({"code": "missing_diagnostics", "count": fallback, "names": fallback_names[:12], "severity": "high"})
-    if no_age:
+    if no_age and retention_ok:
         limitations.append({"code": "retention_unmeasured", "count": len(no_age), "names": [r["name"] for r in no_age[:12]], "severity": "medium"})
-    if rollover_unknown_share:
+    if rollover_unknown_share and retention_ok:
         limitations.append({
             "code": "retention_rollover_unknown",
             "detail": (
@@ -671,10 +812,16 @@ def apply_diagnostics(
             ),
             "severity": "medium" if rollover_unknown_share > RETENTION_UNAGED_MAX_SHARE else "low",
         })
-    if unaged_retention_rows:
+    if unaged_retention_rows and retention_ok:
         limitations.append({"code": "retention_unaged", "count": len(unaged_retention_rows), "names": [r["name"] for r in unaged_retention_rows[:12]], "severity": "medium"})
     if short:
         limitations.append({"code": "short_diagnostic_window", "count": len(short), "deployments": short[:12], "severity": "medium"})
+    if superseded:
+        limitations.append({
+            "code": "duplicate_bundle", "count": len(superseded), "severity": "medium",
+            "detail": "A deployment had more than one bundle. The newest was read and the others were not: "
+                      + "; ".join(f"{d['name']} ({d['file']} not read, {d['kept']} read)" for d in superseded[:6]),
+        })
     if float(coverage.get("bulk_fallback_gb_day") or 0) > 0:
         limitations.append({"code": "bulk_rate_fallback", "bulk_gb_day": coverage["bulk_fallback_gb_day"], "severity": "medium"})
     if unrated and unrated.get("indices"):
@@ -683,7 +830,7 @@ def apply_diagnostics(
     # month and no default stands in for it. Retention sets the estimator's retained-data ladder, so say so.
     meta_out = out.get("meta") or {}
     retention_missing = bool(
-        bulk_sum > 0 and meta_out.get("retention_month_basis") == "unascertained"
+        retention_ok and bulk_sum > 0 and meta_out.get("retention_month_basis") == "unascertained"
     )
     if retention_missing:
         limitations.append({
@@ -696,7 +843,7 @@ def apply_diagnostics(
             ),
             "severity": "high",
         })
-    if meta_out.get("retention_index_weighting") == "per_index":
+    if retention_ok and meta_out.get("retention_index_weighting") == "per_index":
         limitations.append({
             "code": "retention_unweighted",
             "detail": (
@@ -706,11 +853,37 @@ def apply_diagnostics(
             ),
             "severity": "medium",
         })
+    capped_days = float(meta_out.get("retention_index_days") or 0) if meta_out.get("retention_month_basis") == "index_average" else 0.0
+    if retention_ok and capped_days / DAYS_PER_MONTH > 36.001:
+        limitations.append({
+            "code": "retention_capped",
+            "severity": "high",
+            "detail": (
+                f"The store-weighted retention is {capped_days:,.0f} days ({capped_days / DAYS_PER_MONTH:.1f} months), but the "
+                "estimator holds 36 months at most, so 36 is written and retained data is priced at "
+                f"{36 * DAYS_PER_MONTH / capped_days:.0%} of its size. The Observability and Security price is understated."
+            ),
+        })
+    skew = (
+        retention_skew(ech_deployments, meta_out.get("retention_index_days"))
+        if retention_ok and meta_out.get("retention_month_basis") == "index_average" else None
+    )
+    if skew:
+        limitations.append({
+            "code": "retention_skew", "severity": "medium", **skew,
+            "detail": (
+                f"The written retention month is {skew['store_months']} (store-weighted age {skew['store_days']} days), but "
+                f"weighted by each deployment's bulk the age is {skew['bulk_days']} days ({skew['bulk_months']} months). "
+                "The estimator prices ingest x months, so a small long-retention deployment beside a large short-retention "
+                "one raises retained data, and the Observability and Security price, above what the ingest implies. "
+                "Treat the price as a ceiling on retention. --retention-days names a month when the customer's is known."
+            ),
+        })
     coverage["source_precedence"] = source_precedence
     coverage["estimation_limits"] = limitations
     notes = [
         "Ingest GB/day is the write-index sum of index.primaries.bulk.est_bytes_per_day from the Elasticsearch diagnostic bundle. "
-        "The month written to the estimator is the store-weighted average retention across indexes with local primary store, rounded up to a whole month. Each index is aged by its ILM delete policy, else its data-stream retention, else 30 days. The bulk-weighted delete age stays a record. "
+        "The month written to the estimator is the store-weighted average retention across indexes with local primary store, rounded up to a whole month. Each index is aged by its ILM delete policy, else its data-stream retention, each plus the time it sat in hot before rollover. An index with neither has no age and is left out of the average. The bulk-weighted delete age stays a record. "
         "Those two are summed by solution and by region. Search disk and the Search ingest-share denominator use diagnostic local store only; K360 stored sizes are excluded from the diagnostic estimate. "
         "Search query rates, query complexity and hour shares come from the service proxy request logs, and docs/s and "
         "document size from these bundles. ECH ECU stays the K360 bill.",
@@ -754,7 +927,7 @@ def apply_diagnostics(
             f"{fallback} active {noun} {verb} no diagnostic bundle{named}. {adds} no ingest and no stored GB to the estimate. "
             "Pass --unmeasured fail to stop the run."
         )
-    within = [row for row in unaged_retention_rows if row.get("within_threshold")]
+    within = [row for row in unaged_retention_rows if row.get("within_threshold")] if retention_ok else []
     if within:
         shown = ", ".join(
             f"{row['name']} ({float(row.get('unaged_share') or 0) * 100:.1f}%)"
@@ -766,15 +939,15 @@ def apply_diagnostics(
             f"{RETENTION_UNAGED_MAX_SHARE * 100:.0f}% threshold ({shown}). That store is left out of the retention "
             "average. It is not given a default age."
         )
-    if unaged_share is not None and unaged_share > RETENTION_UNAGED_MAX_SHARE:
+    if retention_ok and unaged_share is not None and unaged_share > RETENTION_UNAGED_MAX_SHARE:
         notes.append(
             f"{unaged_share * 100:.0f}% of local store has no ILM delete phase and no data-stream retention. "
             "That store is left out of the retention average: no default age is assumed, and an ILM policy that never "
             "deletes is not read as a month. The written month rests on the rest of the store."
         )
-    elif unaged_retention_rows and not within:
+    elif retention_ok and unaged_retention_rows and not within:
         notes.append("Some local store has no ILM delete phase and no data-stream retention. It is left out of the retention average, with no default age.")
-    if rollover_days_fleet and meta_out.get("retention_month_basis") == "index_average":
+    if retention_ok and rollover_days_fleet and meta_out.get("retention_month_basis") == "index_average":
         notes.append(
             f"Retention counts the time an index sat in hot before it rolled over, {rollover_days_fleet:.1f} days store-weighted. "
             "An ILM delete min_age and a data stream's retention both run from rollover, so an index lives for that age plus "
@@ -786,7 +959,7 @@ def apply_diagnostics(
             "No retention age could be ascertained for any index, so no month was written and Observability and Security "
             "were not quoted. Pass --retention-days to quote them at a month you know."
         )
-    restart_gb = sum(float(r.get("bulk_restart_gb_day") or 0) for r in rows if r.get("name") in used and r.get("name") not in skipped_bundles)
+    restart_gb = sum(float(r.get("bulk_restart_gb_day") or 0) for r in rows if _bundle_key(r) in used and _bundle_key(r) not in skipped_bundles)
     if restart_gb > 0 and bulk_sum > 0 and restart_gb / bulk_sum > 0.05:
         notes.append(
             f"Primary shards of write indices restarted or moved after those indices were created, so their bulk counter is younger than the "

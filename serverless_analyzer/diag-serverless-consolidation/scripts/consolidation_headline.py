@@ -50,7 +50,11 @@ def classify_groups(bar: dict) -> dict:
             (priced if group.get("solution") else failed).append(group)
         elif group.get("left_out_of_quote"):
             left_out.append(group)
-        elif (_num(group.get("bulk_gb_day")) or 0) <= 0 and str(group.get("unpriced_reason") or _NOTHING_TO_PRICE) == _NOTHING_TO_PRICE:
+        elif (
+            (_num(group.get("bulk_gb_day")) or 0) <= 0 and str(group.get("unpriced_reason") or _NOTHING_TO_PRICE) == _NOTHING_TO_PRICE
+            # A Search project is priced on its store, not its bulk, so no bulk never means nothing to price.
+            and group.get("solution") != "search"
+        ):
             nothing.append(group)
         else:
             failed.append(group)
@@ -287,6 +291,7 @@ def apply_peak_month(savings: dict, region_support: dict, pricing_model: dict, p
     would overstate the reduction by however far the bill has since dropped, so it is never the headline.
     `highest_month` keeps it on the record either way.
 
+    `priced_months` is written back too (`comparison`, `comparison_basis`), so the brief names one basis.
     `savings`, the floor option and `with_stays` are all restated against the chosen month, so the cover,
     the 1:1 page and the floor page show the same gap. The window average stays beside it as `ech_window_mo`.
 
@@ -331,6 +336,11 @@ def apply_peak_month(savings: dict, region_support: dict, pricing_model: dict, p
     savings["ech_window_mo"] = savings["ech_list_mo"]
     savings["ech_list_mo"] = ech
     savings["ech_peak"] = block
+    # The priced-months block names the figure the cover compares, so it agrees with `savings.ech_peak`. Its
+    # `average` stays as the record of the window.
+    if isinstance(priced_months, dict):
+        priced_months["comparison"] = ech
+        priced_months["comparison_basis"] = block["basis"]
     restate(savings, one)
     floor = (pricing_model or {}).get("floor")
     if isinstance(floor, dict):
@@ -340,6 +350,17 @@ def apply_peak_month(savings: dict, region_support: dict, pricing_model: dict, p
     if stays and region_support.get("with_stays") is not None:
         region_support["with_stays"] = _with_stays(ech, stays, float(one))
     return block
+
+
+def apply_window_average(savings: dict, priced_months: dict | None) -> None:
+    """`--ech-scope all`: the cover compares the whole quote window, not a month. Say so in the brief.
+
+    `apply_peak_month` does not run for this scope, so `ech_recent_months_priced` would otherwise keep naming
+    a three-month average or a latest month that the cover does not use.
+    """
+    if isinstance(priced_months, dict) and savings.get("ech_list_mo") is not None:
+        priced_months["comparison"] = savings["ech_list_mo"]
+        priced_months["comparison_basis"] = "window_average"
 
 
 def _with_stays(ech: float, stays: float, serverless_mo: float) -> dict:

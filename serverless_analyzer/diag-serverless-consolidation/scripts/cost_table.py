@@ -2,8 +2,9 @@
 
 One row per ECH deployment on the roster, priced or not, so the table accounts for the whole bill:
 
-* `ech_peak_mo` is the deployment's own bill in the month the cover compares (the peak month), and
-  `ech_avg_mo` its quote-window average. When there is no peak month the two are the window average.
+* `ech_peak_mo` is the deployment's own bill in the month the cover compares (the latest complete month;
+  the peak only when `savings.ech_peak.at_peak`), and `ech_avg_mo` its quote-window average. When there is
+  no comparison month (`--ech-scope all`) the two are the window average.
 * `project_mo` is the serverless project priced for that deployment at one project per deployment,
   `ml_mo` its ML-node ECU carried over as an EIS estimate, and `serverless_mo` the two added.
 * `floor_mo` is the deployment's share of the floor project it would be packed into, and `floor_total_mo`

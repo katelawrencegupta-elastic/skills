@@ -796,6 +796,29 @@ def series_rates(stats: dict, streams: list, alias: dict, explain: dict, created
     }
 
 
+def _zone_region(zone: str, provider: str | None = None) -> str | None:
+    """The region a cloud availability zone sits in: `europe-west1-b` -> `europe-west1`, `eu-west-1a` -> `eu-west-1`.
+
+    None for a zone that carries no region name (Azure's are numbers).
+    """
+    z = str(zone or "").strip().lower()
+    if re.fullmatch(r"[a-z]+-[a-z]+\d+-[a-z]", z):          # GCP
+        return z.rsplit("-", 1)[0]
+    if re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d[a-z]", z):     # AWS
+        return z[:-1]
+    return None
+
+
+def bundle_cloud_region(nodes_info: dict) -> str | None:
+    """The one region every node's `availability_zone` attribute names, else None (none, or more than one)."""
+    regions = {
+        _zone_region(((n or {}).get("attributes") or {}).get("availability_zone"))
+        for n in ((nodes_info or {}).get("nodes") or {}).values()
+    }
+    regions.discard(None)
+    return regions.pop() if len(regions) == 1 else None
+
+
 def analyze_bundle(path: Path, *, captured: datetime) -> dict:
     """Bulk GB/day, retention, and primary store size from one diagnostic zip."""
     with zipfile.ZipFile(path) as archive:
@@ -811,6 +834,7 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
         state = _zip_json(archive, "/cluster_state.json") or {}
         alias = _zip_json(archive, "/alias.json") or {}
         recovery = _zip_json(archive, "/recovery.json") or {}
+        nodes_info = _zip_json(archive, "/nodes.json") or {}
 
     # A member that is present and empty is a failed capture, not a quiet cluster. With no nodes there is no
     # collection time, so every write phase is 0 and the bundle would read as 0 GB/day with nothing flagged.
@@ -887,7 +911,7 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
     # sat in hot plus that age. The stored volume the estimator prices is rate x that lifetime, not rate x min_age.
     series_ret, _stream_write, _alias_write = series_members(streams, alias, explain, created)
     hot_days = rollover_days(series_ret, explain, created)
-    write_indices = {family[-1] for family in series_ret.values()}
+    in_series = {name for family in series_ret.values() for name in family}
     by_age: dict[float, float] = defaultdict(float)
     base_age_bytes = 0.0          # sum of the delete or retention age alone x store, the figure before rollover is added
     rollover_day_bytes = 0.0      # sum of time in hot x store
@@ -903,6 +927,8 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
     index_age_bytes = 0.0     # sum of age * store, so a larger index carries more of the written month
     index_count = 0
     docs_total = 0.0          # primary documents in the same indices the local store counts
+    counter_bytes = 0         # bulk payload bytes and indexed documents of the same indices: both are lifetime
+    counter_docs = 0          # counters, so their ratio is the average document as it arrived, before compression
     for ix, body in stats.items():
         store = ((body.get("primaries") or {}).get("store") or {})
         measured = quoted_index_bytes(ix, store, mounted=ix in mounted)
@@ -915,6 +941,13 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
             continue
         local += nbytes
         docs_total += float(((body.get("primaries") or {}).get("docs") or {}).get("count") or 0)
+        if _user_index(ix):
+            prim = body.get("primaries") or {}
+            took_bytes = int(((prim.get("bulk") or {}).get("total_size_in_bytes")) or 0)
+            took_docs = int(((prim.get("indexing") or {}).get("index_total")) or 0)
+            if took_bytes > 0 and took_docs > 0:
+                counter_bytes += took_bytes
+                counter_docs += took_docs
         info = explain.get(ix) or {}
         age = delete_age.get(info.get("policy")) if info.get("managed") else None
         if age is None:
@@ -929,8 +962,10 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
             continue
         base = float(age)
         hot = hot_days.get(ix)
-        if hot is None and ix in write_indices:
-            # The write index has not rolled yet, and nothing rolled before it in this bundle to measure from.
+        if hot is None and ix in in_series:
+            # The write index has not rolled yet and nothing rolled before it to measure from, or a rolled
+            # generation whose creation and rollover dates the bundle did not record. Either way it is in a
+            # rollover series and has a time in hot that could not be measured, so it is not a standalone index.
             # The policy's rollover max_age is an upper bound on time in hot. With neither, no rollover time
             # is added (a floor) and the store is counted so the quote can say so.
             hot = hot_rollover_max_age_days(policies, info.get("policy")) if info.get("managed") else None
@@ -970,6 +1005,8 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
         basis, days = "partial", weighted
     return {
         "cluster": health.get("cluster_name"),
+        # The cloud region the nodes report, for a deployment whose billing carries none.
+        "cloud_region": bundle_cloud_region(nodes_info),
         "bulk_gb_day": round(gb_day, 3),
         "uptime_days_min": round(min(hot_up), 1) if hot_up else None,
         "retention_days": round(days, 3) if days else None,
@@ -999,6 +1036,10 @@ def analyze_bundle(path: Path, *, captured: datetime) -> dict:
         # Local primary store bytes and primary documents, for the average document size of Search ingest.
         "store_bytes": int(local),
         "docs_count": int(docs_total),
+        # Bulk bytes and indexed documents over the indices that took bulk writes. Search's average document is
+        # their ratio. 0 and 0 when the bundle carries no indexing counter.
+        "bulk_counter_bytes": counter_bytes,
+        "indexed_docs": counter_docs,
         "dataset_gb": round((dataset + snapshot) / 1e9, 2),
         "snapshot_gb": round(((dataset - local) + snapshot) / 1e9, 2),
         # logs + metrics + traces is bulk_gb_day. k8s_logs is the part of logs from Kubernetes.

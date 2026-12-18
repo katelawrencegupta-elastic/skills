@@ -106,6 +106,38 @@ def index_retention_months(rows: list[dict]) -> int | None:
     return whole_months(days / DAYS_PER_MONTH)
 
 
+def retention_applies(rows) -> bool:
+    """True when a retention month is used by something priced: an Observability or Security deployment has bulk.
+
+    The month sets the Observability and Security estimators' retained-data ladder. Search disk is the measured
+    local store and is not scaled by it, so a fleet with no Observability or Security bulk has no use for a month,
+    and the retention checks, limits and notes do not apply to it. `rows` are the account's deployment rows.
+    """
+    return any(
+        isinstance(d, dict)
+        and d.get("platform") != "serverless"
+        and (d.get("solution") or "search") in ("observability", "security")
+        and float(d.get("daily_raw_gb") or 0) != 0
+        for d in rows or []
+    )
+
+
+def written_month(meta: dict | None) -> int | None:
+    """The month written to the Observability and Security sheets: `meta.estimate_months`, or None.
+
+    None means no month was ascertained (`retention_month_basis` `unascertained`) or none was recorded. No default
+    month stands in for it, so a caller that gets None writes no month and fills no sheet. A month of 0, a
+    boolean or a non-number is not a month.
+    """
+    meta = meta or {}
+    if meta.get("retention_month_basis") == "unascertained":
+        return None
+    value = meta.get("estimate_months")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) < 1:
+        return None
+    return int(value)
+
+
 def written_retention_months(rows: list[dict]) -> tuple[int | None, str]:
     """(whole month or None, basis) for the Observability and Security sheets when no month was named.
 
@@ -284,26 +316,6 @@ def plan_floor_for_rows(rows: list[dict]) -> int:
     return min(logical, n)
 
 
-def reduction_counts(ceiling: int, floor: int) -> list[int]:
-    """Ceiling, then round(previous × 0.75) until the floor. Half-to-even. The series stops at the floor."""
-    if ceiling <= 0:
-        return []
-    floor_n = min(max(int(floor), 1), ceiling)
-    counts = [ceiling]
-    current = ceiling
-    while current > floor_n:
-        nxt = int(round(current * 0.75))
-        if nxt >= current:
-            nxt = current - 1
-        if nxt <= floor_n:
-            if counts[-1] != floor_n:
-                counts.append(floor_n)
-            break
-        counts.append(nxt)
-        current = nxt
-    return counts
-
-
 def _split_within_pairs(pairs: list[list[dict]], count: int) -> list[list[dict]]:
     """`count` projects, at least one per region and feature. Extras stay inside that pair."""
     slots = [1] * len(pairs)
@@ -328,46 +340,38 @@ def _split_within_pairs(pairs: list[list[dict]], count: int) -> list[list[dict]]
 
 
 def region_feature_plans(rows: list[dict]) -> list[dict]:
-    """Two bars: the ceiling (one project per ECH deployment) and the floor (one per region and feature).
+    """The deployment-count plan: the ceiling and the floor, nothing between.
 
-    The 25%-fewer steps between them are not priced or drawn: the report shows the gap between 1:1 and the
-    floor, and each extra priced step was one more estimator total that could rise against the one before.
+    The ceiling is one project per ECH deployment (the headline). The floor is one project per region and
+    feature. The report shows the gap between the two. When every deployment is already its own region and
+    feature there is no floor to draw, and the plan is the ceiling alone.
     """
     n = len(rows)
+    if n <= 0:
+        return []
     buckets: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         buckets.setdefault(_pair_key(row), []).append(row)
     pairs = sorted(buckets.values(), key=lambda g: -sum(_num(r, "store_gb") for r in g))
     floor = plan_floor_for_rows(rows)
-    counts = reduction_counts(n, floor)
-    plans = []
-    previous = None
-    for step, count in enumerate(counts):
-        if n == 0 or count <= 0:
-            groups = []
-            label = "Ceiling"
-        elif count >= n:
-            groups = [[row] for row in sorted(rows, key=lambda r: -_num(r, "bulk_gb_day"))]
-            label = "Ceiling"
-        elif count <= len(pairs):
-            groups = [list(pair) for pair in pairs]
-            label = "Floor"
-        else:
-            groups = _split_within_pairs(pairs, count)
-            label = "−25%"
-        plans.append({
-            "cut_pct": step,
-            "label": label,
-            "projects": len(groups) if groups else count,
-            "from_projects": previous,
-            "groups": groups,
-            "floor": floor,
-        })
-        previous = len(groups) if groups else count
-    ends = [p for p in plans if p["label"] in ("Ceiling", "Floor")]
-    if len(ends) == 2 and ends[1]["label"] == "Floor":
-        ends[1]["from_projects"] = ends[0]["projects"]
-    return ends
+    ceiling = {
+        "cut_pct": 0,
+        "label": "Ceiling",
+        "projects": n,
+        "from_projects": None,
+        "groups": [[row] for row in sorted(rows, key=lambda r: -_num(r, "bulk_gb_day"))],
+        "floor": floor,
+    }
+    if floor >= n:
+        return [ceiling]
+    return [ceiling, {
+        "cut_pct": 1,
+        "label": "Floor",
+        "projects": len(pairs),
+        "from_projects": n,
+        "groups": [list(pair) for pair in pairs],
+        "floor": floor,
+    }]
 
 
 def pack(rows: list[dict], n: int) -> list[list[dict]]:

@@ -685,7 +685,8 @@ class PhaseGuardTests(unittest.TestCase):
         self.assertEqual(priced["comparison_basis"], "latest_complete_month")
         scored = integrity_score({"billing_window": priced})
         row = next(item for item in scored["checks"] if item["check"] == "Billing window")
-        self.assertFalse(row["passed"])
+        self.assertTrue(row["passed"])
+        self.assertTrue(row["warning"])
         acc["consolidation"] = {
             "savings": {"serverless_mo": 2600, "list_mo": None, "ech_list_mo": None, "list_pct": None},
             "ech_scope": {"status": "unavailable"},
@@ -1143,6 +1144,23 @@ class PhaseGuardTests(unittest.TestCase):
         self.assertTrue(region_table_is_stale(read + dt.timedelta(days=31)))
         self.assertIsNone(region_table_age_days("not a date"))
         self.assertFalse(region_table_is_stale("not a date"))
+
+    def test_the_regions_page_is_parsed_and_diffed_against_the_table(self):
+        from serverless_regions import SERVERLESS_REGIONS, diff_against_page, parse_regions_page
+        def page(extra_aws="", drop=None):
+            rows = {p: sorted(r) for p, r in SERVERLESS_REGIONS.items()}
+            if drop:
+                rows["gcp"].remove(drop)
+            table = lambda codes: "| Region | Name |\n|---|---|\n" + "\n".join(f"| {c} | Somewhere |" for c in codes)
+            return (
+                "# Serverless regions\n## Amazon Web Services (AWS) regions\n" + table(rows["aws"] + ([extra_aws] if extra_aws else []))
+                + "\n## Microsoft Azure regions\n" + table(rows["azure"]) + "\n## Google Cloud Platform (GCP) regions\n" + table(rows["gcp"])
+                + "\n## Marketplaces\nUse eu-central-1 or europe-west1.\n| eu-north-1 | not a region row |\n"
+            )
+        self.assertEqual({p: set(r) for p, r in SERVERLESS_REGIONS.items()}, parse_regions_page(page()))
+        self.assertEqual(diff_against_page(page()), {})
+        self.assertEqual(diff_against_page(page(extra_aws="me-south-1"))["aws"], {"added": ["me-south-1"], "removed": []})
+        self.assertEqual(diff_against_page(page(drop="us-west1"))["gcp"], {"added": [], "removed": ["us-west1"]})
 
     def test_a_stale_table_that_moved_a_deployment_is_a_limit_and_otherwise_silent(self):
         import copy

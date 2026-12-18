@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -256,6 +257,7 @@ def parse_args(argv=None, description: str | None = None):
     ap.add_argument("--date", default=None, help="YYYY-MM-DD for the run key (default today UTC)")
     ap.add_argument("--retention-months", type=float, default=3.0, help="Assumed retention for the K360 backup (stored GB ÷ retention). K360 has no raw ingest total")
     ap.add_argument("--retention-days", type=int, default=None, help="Diagnostic quote only: write this retention instead of the index average. The estimator stores whole months, rounded up.")
+    ap.add_argument("--ingest-override", action="append", default=None, metavar="NAME=GB_DAY", help="Diagnostic quote only: price this deployment at GB_DAY of bulk ingest instead of its measured rate (a sensitivity case, for example when the bundle was taken hours after a restart). Repeat for more deployments. The run is a draft, is keyed apart from the measured run, and says so in limits")
     ap.add_argument("--security-retention-months", type=float, default=None, help="Override for the Security estimator (default = --retention-months)")
     ap.add_argument("--skip-sizing", action="store_true", help="Never run the ECH>50%% estimator step")
     ap.add_argument("--force-sizing", action="store_true", help="Run sizing even if ECH <= 50%%")
@@ -277,19 +279,77 @@ def parse_args(argv=None, description: str | None = None):
     ap.add_argument("--preflight", action="store_true", help="Consolidation only: check .env, the Sheets and es3 virtualenvs, admin access, and the git state, then stop without running anything")
     ap.add_argument("--allow-dirty", action="store_true", help="Run even when serverless_analyzer has uncommitted changes. The PDF is marked DRAFT.")
     ap.add_argument("--allow-partial", action="store_true", help="Keep going when a sizing step fails. The PDF is DRAFT and shows no saving.")
-    ap.add_argument("--allow-nearest-region", action="store_true", help="When the provider default is also absent, price the nearest same-provider region. A region that is not listed is otherwise priced as AWS us-east-1, Azure eastus, or GCP us-east1. Integrity still fails.")
+    ap.add_argument("--allow-nearest-region", action="store_true", help="When the provider default is also absent, price the nearest same-provider region. A region that is not listed is otherwise priced as AWS us-east-1, Azure eastus, or GCP us-east1. The quote stays unverified: Region fidelity scores a warning.")
+    ap.add_argument("--search-per-deployment", action="store_true", help="Consolidation only: read each Search deployment's own traffic from the proxy logs (after its region's) and price the one-project-per-deployment projects on it, instead of dividing the region's traffic by store share. Slower (one more read per deployment). The run is keyed apart from the default run and the method stamp records it")
     ap.add_argument("--proxy-days", type=int, default=7, help="Consolidation only: complete UTC days of service proxy request logs to read for Search QPS, complexity and hour shares (default 7)")
     ap.add_argument("--search-notebook", action="store_true", help="Price Search with the es3-estimator notebook library instead of the Search estimator sheet (the default)")
-    ap.add_argument("--support", default=None, help="Support tier written to the serverless estimators: Standard, Gold, Platinum or Enterprise (Limited, Base, Enhanced and Premium also work). Default Premium, which the estimator prices as Enterprise (15%%). It is not read from the account.")
+    ap.add_argument("--support", default=None, type=lambda v: str(v).strip().title(), choices=["Enterprise", "Premium", "Standard"], help="Support on the serverless estimate: Enterprise (15%%, the default; Premium is the same) or Standard (none). Serverless adds Enterprise support only, so Gold and Platinum are not accepted.")
     args = ap.parse_args(argv)
     if not 1 <= int(args.lookback_days) <= 365:
         ap.error("--lookback-days must be from 1 to 365")
     if not 0 <= float(args.min_priced_ecu_pct) <= 100:
         ap.error("--min-priced-ecu-pct must be from 0 to 100")
+    args.ingest_overrides = parse_ingest_overrides(args.ingest_override)
     if args.exclude_deployment:
         from exclusions import parse_ids
         args.exclude_ids = parse_ids(args.exclude_deployment)
     return args
+
+
+def price_flag_suffix(args) -> str:
+    """Run-key suffix for the flags that change the quote or its verdict, in a fixed order.
+
+    A rerun with one of them never reuses the default run's folder, Drive sheets or PDFs, so a draft or
+    different-window quote cannot replace the verified one under the same title. A flag at its default adds nothing.
+    """
+    def get(name, default=None):
+        return getattr(args, name, default)
+
+    parts: list[str] = []
+    support = str(get("support") or "").strip().lower()
+    if support and support not in ("enterprise", "premium"):      # Enterprise is the default and Premium is the same
+        parts.append(f"support{support}")
+    if get("lookback_days", 90) != 90:
+        parts.append(f"lookback{int(get('lookback_days'))}")
+    if get("ech_scope", "priced") != "priced":
+        parts.append(f"scope{get('ech_scope')}")
+    if get("proxy_days", 7) != 7:
+        parts.append(f"proxy{int(get('proxy_days'))}")
+    if get("unmeasured", "exclude") != "exclude":
+        parts.append(f"unmeasured{get('unmeasured')}")
+    if get("min_priced_ecu_pct", 90.0) != 90.0:
+        parts.append(f"minpriced{get('min_priced_ecu_pct'):g}")
+    for flag, tag in (
+        ("search_notebook", "notebook"), ("allow_nearest_region", "nearest"), ("skip_deployment_plan", "noplan"),
+        ("keep_serverless_spend", "keepspend"), ("allow_dirty", "dirty"), ("allow_partial", "partial"),
+        ("allow_missing_diags", "missingdiags"),
+    ):
+        if get(flag, False):
+            parts.append(tag)
+    if get("diags_dir"):
+        import hashlib
+        parts.append("diags" + hashlib.sha1(str(Path(str(get("diags_dir"))).resolve()).encode()).hexdigest()[:6])
+    return "".join(f"_{p}" for p in parts)
+
+
+def parse_ingest_overrides(values) -> dict[str, float]:
+    """`NAME=GB_DAY` flags (repeated, or a comma list) to {name: GB/day}. A bad pair stops the run."""
+    out: dict[str, float] = {}
+    for raw in values or []:
+        for part in str(raw).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            name, sep, value = part.rpartition("=")
+            name = name.strip()
+            try:
+                gb_day = float(value)
+            except ValueError:
+                gb_day = float("nan")
+            if not sep or not name or not math.isfinite(gb_day) or gb_day <= 0:
+                raise SystemExit(f"--ingest-override {part!r} must be NAME=GB_DAY with GB_DAY a number above 0")
+            out[name] = gb_day
+    return out
 
 
 def load_id_to_name(args, env: dict, org: dict, need: list[str] | None = None, names: list[str] | None = None) -> dict[str, str]:
@@ -347,7 +407,7 @@ def auto_exclude_monitoring(args, env: dict, org: dict, acc: dict) -> list[str]:
     names = monitoring_names(d.get("name") for d in rows if d.get("platform") != "serverless")
     if not names:
         return []
-    ids, unresolved = ids_for_names(names, load_id_to_name(args, env, org, None, names))
+    ids, unresolved = ids_for_names(names, load_id_to_name(args, env, org, None, names), org.get("deployment_ids"))
     if unresolved:
         print(f"WARN: no deployment id for monitoring cluster(s) {', '.join(unresolved)}: they are left out of billing and the plan, but a bundle on disk for them is not skipped. Pass --exclude-deployment <id> to be sure.", file=sys.stderr)
     merged = list(getattr(args, "exclude_ids", None) or [])
@@ -471,7 +531,8 @@ def prepare_account(args):
         from exclusions import apply_exclusions, run_key_suffix
         excluded = args.excluded = resolve_excluded(args, env, org, exclude_ids or [])
         # A monitoring cluster with no resolvable id is still removed, by name.
-        have = {e["name"] for e in excluded}
+        label_by_id = {str(i).lower(): label for label, i in (org.get("deployment_ids") or {}).items()}
+        have = {e["name"] for e in excluded} | {label_by_id.get(str(e.get("id") or "").lower()) for e in excluded}
         excluded += [{"id": None, "name": n, "reason": "monitoring cluster"} for n in auto_names if n not in have]
         for e in excluded:
             if e["name"] in auto_names:
@@ -483,6 +544,19 @@ def prepare_account(args):
     run_key = apply_retention_override(
         acc, run_key, getattr(args, "estimate_months", None), getattr(args, "retention_days", None),
     )
+    if getattr(args, "ingest_overrides", None):
+        # A sensitivity case never shares a run folder, a Drive title or a PDF with the measured run.
+        run_key = f"{run_key}_ingest_override"
+        acc["meta"]["run_key"] = run_key
+    suffix = price_flag_suffix(args)
+    if suffix:
+        run_key = f"{run_key}{suffix}"
+        acc["meta"]["run_key"] = run_key
+    if getattr(args, "search_per_deployment", False):
+        # The one-project-per-deployment price differs from the default method's, so it never replaces that run's
+        # folder, Drive sheets or PDFs.
+        run_key = f"{run_key}_per_deployment"
+        acc["meta"]["run_key"] = run_key
     root = Path(args.artifacts_root) if args.artifacts_root else artifacts_root()
     folder = root / run_key
     seal_dir(root)

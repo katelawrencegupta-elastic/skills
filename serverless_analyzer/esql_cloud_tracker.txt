@@ -1,0 +1,83 @@
+// Search-estimator inputs from Cloud Tracker (K360), no proxy logs.
+// Replace the org id list. Same method as k360-org-report fetch_org.py fetch_workload.
+//
+// index_telemetry keeps cumulative per-index counters, sampled about once a day.
+// So QPS here is a day average (sum of day-over-day deltas / 86400), not a peak-minute
+// figure, and peak / non_peak / idle are day-share proxies (K360 has no hourly series),
+// not the weekday 13:00-23:00 UTC window the proxy query uses.
+// Latency is mean ms per search (search_time_ms delta / search_total delta), not p90.
+// Counter resets (index recreated, node restart) can overstate one index-day. The
+// "day > 4x median" filter drops the worst of them.
+FROM cloud-tracker-index_telemetry-*
+| WHERE organization.id IN ("YOUR_ORG_ID_1", "YOUR_ORG_ID_2")
+ AND @timestamp >= NOW() - 22 days
+ AND NOT STARTS_WITH(index.name, ".")
+ AND NOT STARTS_WITH(index.name, "partial-")
+// Copy each sample into its own day and the next day. A bucket that holds both
+// samples (n >= 2) gives that day's delta as MAX - MIN. Edge buckets have one sample
+// and are dropped.
+| EVAL
+ sample_day = DATE_TRUNC(1 day, @timestamp),
+ day = MV_APPEND(sample_day, sample_day + 1 day)
+| MV_EXPAND day
+| STATS
+ n = COUNT(*),
+ search_delta = MAX(index.search_total) - MIN(index.search_total),
+ time_delta = MAX(index.search_time_ms) - MIN(index.search_time_ms)
+ BY index.name, day
+| WHERE n >= 2
+| STATS
+ search_delta = SUM(search_delta),
+ time_delta = SUM(time_delta)
+ BY day
+| WHERE search_delta > 0
+| EVAL qps = search_delta / 86400.0
+| INLINE STATS median_qps = MEDIAN(qps)
+| WHERE qps <= 4 * median_qps
+| INLINE STATS
+ p10_qps = PERCENTILE(qps, 10),
+ p75_qps = PERCENTILE(qps, 75)
+| EVAL
+ // Idle: at or below 1 QPS and at or below p10. Peak: any other day at or above p75.
+ window = CASE(
+ qps <= 1 AND qps <= p10_qps, "idle",
+ qps >= p75_qps, "peak",
+ "non_peak"
+ )
+| STATS
+ days = COUNT(*),
+ avg_qps = AVG(qps),
+ max_qps = MAX(qps),
+ median_day_qps = MAX(median_qps),
+ searches = SUM(search_delta),
+ search_ms = SUM(time_delta)
+ BY window
+| INLINE STATS total_days = SUM(days)
+| EVAL
+ pct_of_days = ROUND(100.0 * days / total_days, 0),
+ complexity_ms = search_ms / searches,
+ // Peak = busiest day. Non-peak = median day. Idle = 0.
+ recommended_qps = CASE(
+ window == "peak", CEIL(max_qps),
+ window == "non_peak", CEIL(median_day_qps),
+ 0
+ ),
+ // Complexity: Low < 50 ms, Medium < 200 ms, High otherwise
+ query_complexity = CASE(
+ complexity_ms < 50, "low",
+ complexity_ms < 200, "medium",
+ "high"
+ ),
+ avg_qps = ROUND(avg_qps, 1),
+ max_qps = ROUND(max_qps, 1),
+ complexity_ms = ROUND(complexity_ms, 0)
+| KEEP
+ window,
+ pct_of_days,
+ recommended_qps,
+ query_complexity,
+ avg_qps,
+ max_qps,
+ complexity_ms,
+ days
+| SORT window ASC

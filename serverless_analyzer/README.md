@@ -88,7 +88,7 @@ Prices Observability and Security from Elasticsearch diagnostic bundles. Daily G
 | `consolidation_headline.py` | Decides which number is the quote: the Ceiling bar of the deployment-count plan plus the ML capacity (one serverless project per ECH deployment), or the consolidated floor when a project at the ceiling has no price. Runs before the integrity checks so they score the printed number |
 | `consolidation_eis.py` | Search EIS and ML-node ECU, behind one completeness gate. ML comes off the ECH side whether or not Search was quoted |
 | `quote_checks.py` | Checks the estimator layout before a write, the sheet echo, coverage, retention, unrated ingest, and published totals. No network |
-| `diag_inputs.py` | Prints 2–5 project packs and per-deployment inputs. It does not quote dollars |
+| `diag_inputs.py` | Builds the deployment-count plan (the 1:1 ceiling and the floor), and prints 2–5 project packs and per-deployment inputs from the command line. It does not quote dollars |
 | `privacy.py` | Sets private file modes and warns when `.env` or an in-repo `diag_artifacts/` folder would be committed |
 | `test_bundles.py`, `test_estimates.py`, `test_quote.py`, `test_integrity.py`, `test_operations.py`, `test_proxy_logs.py`, `test_search_inputs.py`, `test_search_sheet.py`, `test_docs.py` | Offline unit tests, by area. No Google account, no sheets, and no proxy logs. Run them with `python3 -m unittest discover -s . -p 'test_*.py'` from `diag-serverless-consolidation/scripts` |
 | `fixture_loader.py`, `strip_fixture.py` | `strip_fixture.py` copies a run down to the fields a consolidation reads and replaces customer names. `fixture_loader.py` loads the three stripped reference runs in `scripts/tests/fixtures` for the suites |
@@ -100,14 +100,14 @@ Run options worth knowing:
 - Search needs `PROXY_LOGS_URL` and `PROXY_LOGS_API_KEY` in `.env` or the environment. Without them there is no Search quote, rather than a degraded one. `--proxy-days` (default 7) sets how many complete UTC days of request logs feed QPS, complexity and the hour shares. A region with no proxy traffic is left unquoted and named in `limits`; the other regions still price.
 - `--search-notebook` prices Search with the es3-estimator notebook library instead of the Search estimator sheet, which is the default. `--search-id` (or `SEARCH_SHEET_ID`) points at another Search template. The flag moves every Search figure together — the headline, each region, the deployment-count bars and the search-power profiles — and the two paths are never mixed in one run.
 - Diagnostic zips older than 30 days by file date raise `stale_diagnostic_bundles`, whether they came from `--diags-dir`, a pull that fell back to zips on disk, or an earlier run. A copied or re-downloaded zip looks newer than its capture.
-- `--exclude-deployment <id>` (repeat or comma list) removes a deployment from the whole run. The run key gains `_excluding_<n>`, and page 1 names what was left out.
-- `--ech-scope priced|all` (default `priced`) sets the ECH side of the comparison: only deployments that got a serverless price, or the whole billing window. Page 1 names what was not compared.
+- `--exclude-deployment <id>` (repeat or comma list) removes a deployment from the whole run. The run key gains `_excluding_<n>`, and the cover names what was left out.
+- `--ech-scope priced|all` (default `priced`) sets the ECH side of the comparison: only deployments that got a serverless price, or the whole billing window. The cover names what was not compared.
 - `--unmeasured exclude|fail` (default `exclude`) says what an active deployment with no bundle does: left off both sides of the comparison, or a stop that names every one of them. There is no K360 mode: a size that was never measured cannot enter a diagnostic estimate.
 - `--min-priced-ecu-pct N` (default 90) fails integrity when priced deployments carry less than that share of the ECH deployments' billed cost.
 - `--keep-serverless-spend` leaves existing serverless projects' cost in the ECH figure under `--ech-scope all`.
-- `--allow-missing-diags` continues when a diagnostic download still fails after its retries. Page 1 then lists the deployments that were not measured.
-- When serverless at list costs more than the ECH billed cost, page 1 reads "increase" with an up arrow instead of "reduction".
-- The consolidation PDF carries a per-cluster page after the deployment-count page: each cluster's serverless $/mo as its own project, then at every step down to the floor.
+- `--allow-missing-diags` continues when a diagnostic download still fails after its retries. The cover then lists the deployments that were not measured.
+- When serverless at list costs more than the ECH billed cost, the cover reads "increase" with an up arrow instead of "reduction".
+- The consolidation PDF carries a per-cluster page after the deployment-count page: each cluster's serverless $/mo as its own project, then as its share of the floor project it would be packed into.
 - `--lookback-days` (default 90) is the billing window: the ECH month and the roster of active deployments. ECH dollars are the K360 billing `cost` field as billed. No ARR ÷ commit rate is applied.
 - `--retention-days N` replaces the measured month with a named age, still written as a whole month. Bulk GB/day stays the measured rate.
 - `--preflight` checks `.env`, the Sheets and es3 virtualenvs, admin access, the org report's daily series and the git state in one table, then stops. The local half of it runs at the start of every run, so a missing virtualenv is caught before the downloads rather than once there is a quote to fill.

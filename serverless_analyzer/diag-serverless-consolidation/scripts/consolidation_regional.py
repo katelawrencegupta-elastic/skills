@@ -8,10 +8,11 @@ from pathlib import Path
 
 from serverless_regions import group_provider
 from consolidation_scope import (
-    BILLING_WINDOW_MIN_SHARE, ESTIMATE_MONTHS, _clear_components, _money, _stash_model,
+    BILLING_WINDOW_MIN_SHARE, _clear_components, _money, _stash_model,
     e73_blocks_quote, ingest_echo, integrity_score, region_match_how, unpriced_reason,
 )
 from search_inputs import exact_inputs
+from diag_inputs import retention_applies, written_month
 
 def es3_estimator_python() -> str:
     """Interpreter the es3 notebook library runs under."""
@@ -195,7 +196,7 @@ def regional_quote(
             item["annual_year1"] = None
             item["annual_steady_state"] = None
         item["sizing_monthly"] = item["monthly"]
-        item["pricing"] = how
+        item["pricing"] = how if gb > 0 else "not priced: no local store to split the read-back on"
         priced.append(item)
     return {
         "mode": "store_split",
@@ -227,6 +228,12 @@ def _mark_search_unquoted(acc: dict, classified: list[dict]) -> None:
 def _replicate_by_region(acc: dict, by_solution: dict, groups: list[dict], notes: list[str]) -> bool:
     """One serverless project per solution per region. Each project uses its own sizing when one was written.
     """
+    # build_consolidation runs more than once on the same account. The flag is set only by the pass that
+    # sees a Search region without a read-back, so a pass that runs before the sheets are sized must not
+    # leave it behind for the final one: clear it here and let this pass set it again if it still applies.
+    for dep in (acc.get("solutions") or {}).get("by_deployment") or []:
+        if isinstance(dep, dict):
+            dep.pop("search_unquoted", None)
     es3_failures: list[dict] = []
     spans = {}
     for g in groups:
@@ -259,13 +266,20 @@ def _replicate_by_region(acc: dict, by_solution: dict, groups: list[dict], notes
                 region_daily = float(g.get("daily_raw_gb") or 0)
             except (TypeError, ValueError):
                 region_daily = 0.0
-            if sol == "security":
-                if region_daily <= 0:
-                    continue
+            # The regional sizing step writes no sheet for a region with nothing to price, so the region has no read-back
+            # to wait for. Counting it as "missing" pushed the whole solution off per-region pricing onto a store split.
+            if (sol == "security" or (sol == "observability" and g.get("has_daily"))) and region_daily <= 0:
+                continue
+            if sol == "search" and g["stored_gb"] <= 0:
+                continue
             saved_hit = saved.get((sol, g["region"])) or {}
             saved_rb = saved_hit.get("readback") or {}
             saved_search = sol == "search" and _money(saved_rb.get("monthly_steady_state")) is not None
-            if sol == "search" and g["stored_gb"] > 0 and (str(blk.get("pricing") or "").startswith("es3-estimator") or saved_search):
+            # A Search region whose sheet step ran and failed (no read-back, only an error) is still a Search
+            # sheet region: it is left unquoted, not sent down the generic path that marks it "missing" and
+            # omits Search for every region.
+            saved_search_failed = sol == "search" and bool(saved_hit) and not saved_search
+            if sol == "search" and g["stored_gb"] > 0 and (str(blk.get("pricing") or "").startswith("es3-estimator") or saved_search or saved_search_failed):
                 search_how = region_match_how(saved_hit.get("region_match"))
                 if saved_rb and search_how in {"nearest", "none", "unknown"}:
                     notes.append(f"Search {g['region']} is not on the estimator list, so that region was not quoted.")
@@ -540,7 +554,7 @@ def _priced_search_names(acc: dict, by_solution: dict, scope: dict | None) -> se
             continue
         if accepted_regions is not None and region_by_name.get(name) not in accepted_regions:
             continue
-        if scope is not None:
+        if scope is not None and "unpriced" in scope:
             if name in unpriced_names:
                 continue
         elif unpriced_reason(dep, by_solution, diagnostic) is not None:
@@ -750,6 +764,13 @@ def _sync_plan_to_quote(acc: dict, by_solution: dict) -> None:
                 group["left_out_of_quote"] = True
                 gap = True
                 continue
+            if group.get("search_left_out"):
+                # The headline quotes this Search region and the ECH side counts this project's bill, so a project
+                # that failed to price is a gap. Carrying it at $0 would overstate the reduction.
+                group["monthly"] = None
+                group["unpriced_reason"] = str(group["search_left_out"])
+                gap = True
+                continue
             if group.get("monthly") is None:
                 gap = True
                 continue
@@ -844,12 +865,14 @@ def _integrity(acc: dict, sz: dict, by_solution: dict, quotes: list[dict], headl
         # average set it. The K360 backup prices an assumed month by design, so it is n/a there.
         "retention_month": None if sz.get("ingest_source") != "diagnostics" else {
             # None when no retention could be ascertained: no month was written and nothing stands in for it.
-            "months": None if (acc.get("meta") or {}).get("retention_month_basis") == "unascertained" else int((acc.get("meta") or {}).get("estimate_months") or ESTIMATE_MONTHS),
+            "months": written_month(acc.get("meta")),
             "index_count": (acc.get("meta") or {}).get("retention_index_count"),
             "index_days": (acc.get("meta") or {}).get("retention_index_days"),
             "explicit_days": (acc.get("meta") or {}).get("retention_days"),
             "basis": (acc.get("meta") or {}).get("retention_month_basis"),
             "has_bulk": float((coverage or {}).get("bulk_gb_day") or 0) > 0,
+            # False for a fleet with no Observability or Security bulk: nothing priced uses a month.
+            "applies": retention_applies((acc.get("solutions") or {}).get("by_deployment")),
         },
         "eis": (by_solution.get("search") or {}).get("eis_data_status"),
         "search_regions": (by_solution.get("search") or {}).get("by_region") or [],

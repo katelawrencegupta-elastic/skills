@@ -82,7 +82,7 @@ def main() -> None:
     ap.add_argument("--account-json", required=True)
     ap.add_argument("--o11y-id", default=os.environ.get("O11Y_SHEET_ID", DEFAULT_O11Y), type=sheet_id, help="Observability golden template (id or URL)")
     ap.add_argument("--security-id", default=os.environ.get("SECURITY_SHEET_ID", DEFAULT_SECURITY), type=sheet_id, help="Security golden template (id or URL)")
-    ap.add_argument("--support", default=None, help="Support tier for both sheets (default from JSON: Premium)")
+    ap.add_argument("--support", default=None, type=lambda v: str(v).strip().title(), choices=["Enterprise", "Premium", "Standard"], help="Support on the serverless estimate: Enterprise (15%%, the default; Premium is the same) or Standard (none). Serverless adds Enterprise support only, so Gold and Platinum are not accepted.")
     ap.add_argument("--xlsx", action="store_true", help="Export filled estimators as local xlsx workbooks")
     ap.add_argument("--skip-xlsx", action="store_true", help="Do not export xlsx (this is the default)")
     ap.add_argument("--always-copy", action="store_true", help="Copy an estimator even when its slice has no workload")

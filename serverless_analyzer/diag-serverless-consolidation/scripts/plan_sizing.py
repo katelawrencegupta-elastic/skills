@@ -352,7 +352,8 @@ def _search_payload(group: list[dict], *, workload: dict, region_search_gb: dict
     stored = sum(float(row.get("store_gb") or 0) for row in group)
     region = str(group[0].get("region") or "")
     provider = str(group[0].get("provider") or "")
-    block, share_of, err = project_inputs(workload, region, stored, region_search_gb.get(region, 0.0), org_gb)
+    names = [str(row.get("name")) for row in group if row.get("name")]
+    block, share_of, err = project_inputs(workload, region, stored, region_search_gb.get(region, 0.0), org_gb, names=names)
     if err:
         return None, f"Deployment-count plan was not priced: {err}"
     return {
@@ -508,7 +509,9 @@ def plan_sheet_jobs(rows: list[dict], *, run_key: str, name_suffix: str, force_m
                 solution = "observability"
             bulk = float(summary.get("bulk_gb_day") or 0)
             if bulk <= 0:
-                groups.append({"sheet": None, "names": summary.get("names") or [], "bulk_gb_day": 0})
+                # Nothing is ingested, so the project prices at $0 as a Search project with no store does. A missing
+                # price here read as a gap and left the whole bar unpriced.
+                groups.append({"sheet": None, "names": summary.get("names") or [], "bulk_gb_day": 0, "monthly": 0.0, "no_bulk": True})
                 continue
             written = force_months or summary.get("months_written")
             if not written:
@@ -689,9 +692,7 @@ def _plan_solution(cloud_row: dict, measured: dict) -> str:
     use = str(cloud_row.get("use_case") or "").lower()
     if use in known:
         return use
-    template = str(cloud_row.get("template") or "").lower()
-    if any(token in template for token in ("vector", "storage", "search")):
-        return "search"
+    # Anything else is priced as Search, on its store.
     return "search"
 
 

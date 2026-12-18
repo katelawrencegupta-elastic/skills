@@ -8,16 +8,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
+
+from deployment_keys import Labeler, relabel_buckets
 
 ROOT = Path(__file__).resolve().parents[1]
 TAX = json.loads((ROOT / "references" / "taxonomy.json").read_text())
@@ -32,12 +37,37 @@ ORG_KEEP = (
 
 # One month is 30.416 days everywhere a lookback total becomes a monthly figure.
 DAYS_PER_MONTH = 30.416
-# Size of every terms aggregation on deployment.name. An aggregation that still
+# Size of every terms aggregation on deployment.id. An aggregation that still
 # leaves deployments out is named in the output's `truncated` list.
 DEP_TERMS_SIZE = 300
 COMPOSITE_PAGE_SIZE = 5000
+# The latest name of a deployment id, as a sub-aggregation. A terms aggregation on deployment.id reads its
+# name from here (deployment_keys.relabel_buckets).
+DEP_NAME_AGG = {
+    "terms": {"field": "deployment.name", "size": 1, "order": {"latest": "desc"}},
+    "aggs": {"latest": {"max": {"field": "@timestamp"}}},
+}
 COMPOSITE_MAX_PAGES = 10000
 ES_RETRIES = 3
+# The index-telemetry (workload) fetch reads every index of the org, in batches, a few at a time. One
+# call is bounded (180 s, retried), but a big fleet has dozens of batches, so the fetch as a whole has a
+# budget: WORKLOAD_BATCH_BUDGET_S per batch, shared by the workers, never less than WORKLOAD_BUDGET_MIN_S.
+# Past it the batches already read are dropped and Search is not quoted from a partial index set.
+WORKLOAD_BATCH_BUDGET_S = 60
+WORKLOAD_BUDGET_MIN_S = 300
+WORKLOAD_WORKERS = 4
+
+
+def workload_workers() -> int:
+    """Concurrent histogram batches. K360_WORKLOAD_WORKERS overrides it; 1 reads them one at a time."""
+    try:
+        return max(1, int(os.environ.get("K360_WORKLOAD_WORKERS") or WORKLOAD_WORKERS))
+    except ValueError:
+        return WORKLOAD_WORKERS
+
+
+def workload_budget_s(batches: int, workers: int) -> float:
+    return max(float(WORKLOAD_BUDGET_MIN_S), WORKLOAD_BATCH_BUDGET_S * batches / max(1, workers))
 # A storage snapshot older than this many days before the range end is stale.
 STORAGE_STALE_DAYS = 45
 # A deployment with no bill in this many days before the range end is not in org stored GB.
@@ -84,7 +114,12 @@ def es_base_and_key(env: dict[str, str]) -> tuple[str, str]:
     return kibana.rstrip("/").replace(".kb.", ".es."), key
 
 
-def es_post(base: str, key: str, path: str, body: dict) -> dict:
+def _progress(message: str) -> None:
+    """Timestamped progress line on stderr. Diagnostic only."""
+    print(f"k360 {datetime.now(timezone.utc):%H:%M:%S}Z {message}", file=sys.stderr, flush=True)
+
+
+def es_post(base: str, key: str, path: str, body: dict, deadline: float | None = None) -> dict:
     req = urllib.request.Request(
         f"{base}/{path.lstrip('/')}",
         data=json.dumps(body).encode(),
@@ -94,8 +129,15 @@ def es_post(base: str, key: str, path: str, body: dict) -> dict:
     # A long composite walk (hundreds of pages) must not turn into "incomplete data" because one page
     # hit a timeout, a dropped connection, or a 429/5xx. Retry those; anything else fails at once.
     for attempt in range(ES_RETRIES + 1):
+        timeout = 180
+        if deadline is not None:
+            # Past the deadline no call is made, and a call in flight is cut short at it.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"time budget spent before {path} was read")
+            timeout = max(5, min(180, left))
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as e:
             if e.code in (429, 502, 503, 504) and attempt < ES_RETRIES:
@@ -135,6 +177,8 @@ def composite_pages(base: str, key: str, path: str, body: dict, agg_name: str, c
                 consume(bucket)
             pages += 1
             buckets += len(page_buckets)
+            if pages % 10 == 0:
+                _progress(f"{agg_name} composite: {pages} pages, {buckets} buckets so far")
             next_after = result.get("after_key")
             if not page_buckets or not next_after:
                 return {"complete": True, "pages": pages, "buckets": buckets}
@@ -447,46 +491,92 @@ def _workload_index_names(base: str, key: str, org: dict, time_range: dict) -> t
     return [name for name in names if name], bool(status.get("complete"))
 
 
-def _workload_histogram(base: str, key: str, org: dict, hist_range: dict, names: list[str]) -> list[dict]:
-    """Daily max counters for `names`, in batches that stay under the bucket limit."""
-    merged: dict[str, dict[str, dict]] = {}
-    for start in range(0, len(names), _WORKLOAD_HIST_BATCH):
-        chunk = names[start:start + _WORKLOAD_HIST_BATCH]
-        hist = es_post(
-            base,
-            key,
-            "cloud-tracker-index_telemetry-*/_search",
-            {
-                "size": 0,
-                "query": {"bool": {"filter": [
-                    org,
-                    {"range": {"@timestamp": hist_range}},
-                    {"terms": {"index.name": chunk}},
-                ]}},
+def _workload_histogram_body(org: dict, hist_range: dict, chunk: list[str]) -> dict:
+    return {
+        "size": 0,
+        "query": {"bool": {"filter": [
+            org,
+            {"range": {"@timestamp": hist_range}},
+            {"terms": {"index.name": chunk}},
+        ]}},
+        "aggs": {
+            "by_day": {
+                "date_histogram": {"field": "@timestamp", "calendar_interval": "day"},
                 "aggs": {
-                    "by_day": {
-                        "date_histogram": {"field": "@timestamp", "calendar_interval": "day"},
+                    "by_idx": {
+                        "terms": {"field": "index.name", "size": len(chunk)},
                         "aggs": {
-                            "by_idx": {
-                                "terms": {"field": "index.name", "size": len(chunk)},
-                                "aggs": {
-                                    "st": {"max": {"field": "index.search_total"}},
-                                    "tm": {"max": {"field": "index.search_time_ms"}},
-                                    "docs": {"max": {"field": "index.docs_count"}},
-                                    "size": {"max": {"field": "index.dataset_size_bytes"}},
-                                    "doc_count": {"max": {"field": "index.docs_count"}},
-                                },
-                            }
+                            "st": {"max": {"field": "index.search_total"}},
+                            "tm": {"max": {"field": "index.search_time_ms"}},
+                            "docs": {"max": {"field": "index.docs_count"}},
+                            "size": {"max": {"field": "index.dataset_size_bytes"}},
+                            "doc_count": {"max": {"field": "index.docs_count"}},
                         },
                     }
                 },
-            },
-        )
+            }
+        },
+    }
+
+
+def _workload_histogram(base: str, key: str, org: dict, hist_range: dict, names: list[str],
+                        deadline: float | None = None, status: dict | None = None,
+                        workers: int = 1) -> list[dict]:
+    """Daily max counters for `names`, in batches that stay under the bucket limit, `workers` at a time.
+
+    `deadline` is a `time.monotonic()` instant. When it passes, or a batch fails for good, no further
+    batch is started and `status["complete"]` is False: the rows returned are a partial index set and
+    must not be quoted. `status` also carries the batch counts and the reason. Batches are merged in
+    order on the calling thread, so the result does not depend on which finished first.
+    """
+    batches = [names[start:start + _WORKLOAD_HIST_BATCH] for start in range(0, len(names), _WORKLOAD_HIST_BATCH)]
+    total = len(batches)
+    status = status if status is not None else {}
+    status.update({"complete": True, "batches": total, "done": 0})
+    stop = threading.Event()
+    lock = threading.Lock()
+
+    def read(number: int):
+        chunk = batches[number - 1]
+        if stop.is_set():
+            return None
+        began = time.monotonic()
+        _progress(f"workload histogram batch {number}/{total} ({len(chunk)} indices) start")
+        try:
+            hist = es_post(
+                base, key, "cloud-tracker-index_telemetry-*/_search",
+                _workload_histogram_body(org, hist_range, chunk), deadline=deadline,
+            )
+        except (TimeoutError, OSError, SystemExit) as exc:
+            stop.set()
+            _progress(f"workload histogram batch {number}/{total} FAILED after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
+            with lock:
+                if status.get("complete"):
+                    status.update({"complete": False, "reason": f"batch {number} of {total}: {str(exc)[:200]}"})
+            return None
+        _progress(f"workload histogram batch {number}/{total} ok in {time.monotonic() - began:.1f}s")
+        return hist
+
+    began_all = time.monotonic()
+    numbers = list(range(1, total + 1))
+    if workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(read, numbers))
+    else:
+        results = [read(n) for n in numbers]
+    merged: dict[str, dict[str, dict]] = {}
+    for hist in results:
+        if hist is None:
+            continue
+        status["done"] += 1
         for bucket in (hist.get("aggregations") or {}).get("by_day", {}).get("buckets") or []:
             day = str(bucket.get("key_as_string") or "")[:10]
             slot = merged.setdefault(day, {})
             for row in (bucket.get("by_idx") or {}).get("buckets") or []:
                 slot[row["key"]] = row
+    if status["done"] < total and status.get("complete"):
+        status.update({"complete": False, "reason": f"only {status['done']} of {total} batches were read"})
+    _progress(f"workload histogram: {status['done']}/{total} batches in {time.monotonic() - began_all:.1f}s with {workers} worker(s)")
     return [
         {"key_as_string": f"{day}T00:00:00.000Z", "by_idx": {"buckets": list(rows.values())}}
         for day, rows in sorted(merged.items())
@@ -574,7 +664,22 @@ def fetch_workload(
             empty["notes"] = ["index telemetry composite did not finish; Search is not quoted from a partial index set"]
         return empty
 
-    day_buckets = _workload_histogram(base, key, org, hist_range, names)
+    workers = workload_workers()
+    batch_count = (len(names) + _WORKLOAD_HIST_BATCH - 1) // _WORKLOAD_HIST_BATCH
+    budget = workload_budget_s(batch_count, workers)
+    _progress(f"workload: {len(names)} indices in {batch_count} batches, {workers} at a time (budget {budget:.0f}s)")
+    hist_status: dict = {}
+    day_buckets = _workload_histogram(
+        base, key, org, hist_range, names, deadline=time.monotonic() + budget, status=hist_status, workers=workers,
+    )
+    if not hist_status.get("complete"):
+        # A partial index set undercounts search and ingest, so none of it is used.
+        empty["notes"] = [
+            f"index telemetry read {hist_status.get('done')} of {hist_status.get('batches')} batches "
+            f"({hist_status.get('reason')}); Search is not quoted from a partial index set"
+        ]
+        empty["indices_complete"] = False
+        return empty
     series: dict[str, dict[str, tuple[float, float, float, float, float]]] = defaultdict(dict)
     days: list[str] = []
     for b in day_buckets:
@@ -1593,6 +1698,36 @@ def main() -> None:
         )
     filt = [org_q, {"range": {"@timestamp": rng}}]
 
+    # Cloud Tracker names are not unique (more distinct deployment.id than deployment.name values), so every
+    # aggregation below groups on deployment.id and the labeler turns the id into the one name the report keys by:
+    # the name itself unless another id shares it, then `name [id8]`. A renamed deployment is one id and keeps its
+    # latest name. See deployment_keys.py.
+    labeler = Labeler()
+    id_status = composite_pages(
+        base,
+        key,
+        "cloud-tracker-billing-*/_search",
+        {
+            "size": 0,
+            "query": {"bool": {"filter": filt + [{"exists": {"field": "deployment.name"}}]}},
+            "aggs": {
+                "dep_ids": {
+                    "composite": {"size": COMPOSITE_PAGE_SIZE, "sources": [{"id": {"terms": {"field": "deployment.id"}}}]},
+                    "aggs": {"dep_name": DEP_NAME_AGG},
+                }
+            },
+        },
+        "dep_ids",
+        lambda bucket: labeler.register(
+            (bucket.get("key") or {}).get("id"),
+            (((bucket.get("dep_name") or {}).get("buckets")) or [{}])[0].get("key"),
+        ),
+    )
+    labeler.finalize()
+    if not id_status["complete"]:
+        truncated.append("billing.deployment_ids")
+        print(f"WARN: the deployment id list is incomplete: {id_status['reason']}", file=sys.stderr)
+
     bill = es_post(
         base,
         key,
@@ -1602,8 +1737,9 @@ def main() -> None:
             "query": {"bool": {"filter": filt}},
             "aggs": {
                 "by_dep": {
-                    "terms": {"field": "deployment.name", "size": DEP_TERMS_SIZE, "order": {"ecu": "desc"}},
+                    "terms": {"field": "deployment.id", "size": DEP_TERMS_SIZE, "order": {"ecu": "desc"}},
                     "aggs": {
+                        "dep_name": DEP_NAME_AGG,
                         "ecu": {"sum": {"field": "cost"}},
                         "types": {"terms": {"field": "type", "size": 50}, "aggs": {"ecu": {"sum": {"field": "cost"}}}},
                         "skus": {"terms": {"field": "sku", "size": 40}, "aggs": {"ecu": {"sum": {"field": "cost"}}}},
@@ -1677,6 +1813,13 @@ def main() -> None:
         return str(value)[:10]
 
     daily_dep_costs: dict[str, dict[str, float]] = defaultdict(dict)
+    def collect_daily_dep(bucket: dict) -> None:
+        row = bucket.get("key") or {}
+        label = labeler.label(row.get("deployment"))
+        if label is None:      # an id with no name, which a terms source on deployment.name never returned
+            return
+        daily_dep_costs[composite_day(row.get("day"))][label] = float(((bucket.get("ecu") or {}).get("value")) or 0)
+
     daily_dep_status = composite_pages(
         base,
         key,
@@ -1690,7 +1833,7 @@ def main() -> None:
                         "size": COMPOSITE_PAGE_SIZE,
                         "sources": [
                             {"day": {"date_histogram": {"field": "@timestamp", "calendar_interval": "day"}}},
-                            {"deployment": {"terms": {"field": "deployment.name"}}},
+                            {"deployment": {"terms": {"field": "deployment.id"}}},
                         ],
                     },
                     "aggs": {"ecu": {"sum": {"field": "cost"}}},
@@ -1698,17 +1841,16 @@ def main() -> None:
             },
         },
         "daily_deployments",
-        lambda bucket: daily_dep_costs[composite_day((bucket.get("key") or {}).get("day"))].__setitem__(
-            str((bucket.get("key") or {}).get("deployment") or ""),
-            float(((bucket.get("ecu") or {}).get("value")) or 0),
-        ),
+        collect_daily_dep,
     )
 
     daily_ai_by_name: dict[str, dict[str, dict]] = defaultdict(dict)
 
     def collect_daily_ai(bucket: dict) -> None:
         key_row = bucket.get("key") or {}
-        name = str(key_row.get("deployment") or "")
+        name = labeler.label(key_row.get("deployment"))
+        if name is None:
+            return
         day = composite_day(key_row.get("day"))
         sku = str(key_row.get("sku") or "")
         ecu = float(((bucket.get("ecu") or {}).get("value")) or 0)
@@ -1749,7 +1891,7 @@ def main() -> None:
                         "size": COMPOSITE_PAGE_SIZE,
                         "sources": [
                             {"day": {"date_histogram": {"field": "@timestamp", "calendar_interval": "day"}}},
-                            {"deployment": {"terms": {"field": "deployment.name"}}},
+                            {"deployment": {"terms": {"field": "deployment.id"}}},
                             {"sku": {"terms": {"field": "sku"}}},
                         ],
                     },
@@ -1767,7 +1909,7 @@ def main() -> None:
     billing_ai_by_name: dict[str, dict] = {}
 
     def collect_billing_ai(bucket: dict) -> None:
-        name = str((bucket.get("key") or {}).get("deployment") or "")
+        name = labeler.label((bucket.get("key") or {}).get("deployment"))
         if not name:
             return
         billing_ai_by_name[name] = {
@@ -1788,7 +1930,7 @@ def main() -> None:
                 "deployment_ai_totals": {
                     "composite": {
                         "size": COMPOSITE_PAGE_SIZE,
-                        "sources": [{"deployment": {"terms": {"field": "deployment.name"}}}],
+                        "sources": [{"deployment": {"terms": {"field": "deployment.id"}}}],
                     },
                     "aggs": {
                         "eis": {
@@ -1833,8 +1975,9 @@ def main() -> None:
             "aggs": {
                 "use_case": {"terms": {"field": "use_case", "size": 10}},
                 "by_dep": {
-                    "terms": {"field": "deployment.name", "size": DEP_TERMS_SIZE},
+                    "terms": {"field": "deployment.id", "size": DEP_TERMS_SIZE},
                     "aggs": {
+                        "dep_name": DEP_NAME_AGG,
                         "latest": {
                             "top_hits": {
                                 "size": 1,
@@ -1858,8 +2001,9 @@ def main() -> None:
             "query": {"bool": {"filter": [org_clause(org_ids or [org_id])]}},
             "aggs": {
                 "by_dep": {
-                    "terms": {"field": "deployment.name", "size": DEP_TERMS_SIZE},
+                    "terms": {"field": "deployment.id", "size": DEP_TERMS_SIZE},
                     "aggs": {
+                        "dep_name": DEP_NAME_AGG,
                         "latest": {
                             "top_hits": {
                                 "size": 1,
@@ -1889,6 +2033,10 @@ def main() -> None:
         },
     )["hits"]
     inv = {h["_source"]["name"]: h["_source"] for h in inv_res["hits"] if h["_source"].get("name")}
+
+    for response in (bill, feats, telem):
+        if "by_dep" in (response.get("aggregations") or {}):
+            response["aggregations"]["by_dep"] = relabel_buckets(response["aggregations"]["by_dep"], labeler)
 
     # A terms aggregation that left deployments out says so in sum_other_doc_count.
     def _other(agg: dict | None) -> int:
@@ -1931,7 +2079,8 @@ def main() -> None:
         template = b["templates"]["buckets"][0]["key"] if b["templates"]["buckets"] else None
         version = str(b["versions"]["buckets"][0]["key"]) if b["versions"]["buckets"] else None
         feat = feat_by.get(name) or {}
-        inv_row = inv.get(name) or {}
+        # The inventory index has no deployment.id, so it can only be matched on a name that one id carries.
+        inv_row = {} if labeler.collided(name) else (inv.get(labeler.base_name(name)) or {})
         version = version or inv_row.get("stack_version") or (feat.get("deployment") or {}).get("stack_version")
         template = template or inv_row.get("template")
         provider = inv_row.get("provider")
@@ -1997,6 +2146,7 @@ def main() -> None:
         models = sorted({x["model"] for x in infer_skus if x.get("model")})
         item = {
             "name": name,
+            "id": b.get("deployment_id"),
             "version": version,
             "template": template,
             "provider": provider,
@@ -2573,6 +2723,11 @@ def main() -> None:
         },
         # Aggregations that left deployments out (more than DEP_TERMS_SIZE names). Empty when none did.
         "truncated": truncated,
+        # Deployments are keyed by a label made from deployment.id (deployment_keys.py): the name when no other
+        # id has it, else `name [id8]`. `deployment_ids` maps each label to its id. A report without this stamp
+        # was grouped on the name and can have merged two deployments that share one.
+        "deployment_key": "id",
+        "deployment_ids": labeler.ids(),
     }
 
     text = json.dumps(out, indent=2 if args.pretty else None, separators=(",", ":"))

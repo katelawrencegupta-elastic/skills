@@ -27,7 +27,7 @@ from quote_checks import (
 )
 from skill_paths import find_skill
 
-from constants import DAYS_PER_MONTH, ESTIMATE_MONTHS, O11Y_METER_FACTOR
+from constants import DAYS_PER_MONTH, O11Y_METER_FACTOR
 MAX_LOOKBACK_DAYS = 365
 _INGEST_KEYS = (
     "daily_raw_gb", "logs_gb_day", "metrics_gb_day", "siem_gb_day",
@@ -693,6 +693,10 @@ def _apply_eis_to_plan(acc: dict, eis_with_support: float) -> None:
         for group in bar.get("groups") or []:
             names = [name for name in (group.get("names") or []) if name]
             if names and all(((by_name.get(name) or {}).get("solution") or "search") == "search" for name in names):
+                # A group with no price, or one the plan left out, takes no EIS. Giving it a number would turn a
+                # gap into a priced project and hide it from the gap checks.
+                if group.get("monthly") is None or group.get("search_left_out"):
+                    continue
                 search_groups.append(group)
         if not search_groups:
             continue
@@ -775,6 +779,7 @@ def per_cluster_plan(sz: dict, acc: dict, infra: dict | None) -> dict | None:
             # project is shared by stored GB. Observability and Security are shared by bulk GB/day.
             is_search = all(((by_name.get(n) or {}).get("solution") or "search") == "search" for n in names)
             weight = store if is_search else bulk
+            unpriced = g.get("monthly") is None
             money = float(g.get("monthly") or 0)
             # A cluster that was measured and has nothing to price is not sized. One with no bundle is
             # flagged missing. Money a project carries for clusters that are not sized stays
@@ -800,9 +805,13 @@ def per_cluster_plan(sz: dict, acc: dict, infra: dict | None) -> dict | None:
                 if status != "sized":
                     row["steps"][si] = {"monthly": None, "project_monthly": round(money, 2), "pack": len(names)}
                     continue
+                if unpriced:
+                    # The project has no price, so its clusters have none. Showing $0 reads as free.
+                    row["steps"][si] = {"monthly": None, "project_monthly": None, "pack": len(names), "unpriced": True}
+                    continue
                 share = weight[n] / sized_weight if sized_weight > 0 else 1.0 / len(sized)
                 row["steps"][si] = {"monthly": round(money * share, 2), "project_monthly": round(money, 2), "pack": len(names)}
-            if not sized:
+            if not sized and not unpriced:
                 unallocated[si] = round(unallocated[si] + money, 2)
     out_rows = sorted(rows.values(), key=lambda r: (r.get("status") != "sized", -float((r["steps"][0] or {}).get("monthly") or 0)))
     if len(out_rows) < 2:
@@ -867,9 +876,10 @@ def _deployment_groups(acc: dict, infra: dict | None, months: float) -> list[dic
             if g["daily_raw_gb"]:
                 # Default is one year. --retention-days writes another whole month, measured or not.
                 # With no month ascertained the row carries none, so its sheet is not filled.
-                from diag_inputs import ESTIMATE_MONTHS
-                if (acc.get("meta") or {}).get("retention_month_basis") != "unascertained":
-                    row["retention_months"] = int((acc.get("meta") or {}).get("estimate_months") or ESTIMATE_MONTHS)
+                from diag_inputs import written_month
+                month = written_month(acc.get("meta"))
+                if month is not None:
+                    row["retention_months"] = month
         groups.append(row)
     order = {"search": 0, "observability": 1, "security": 2}
     groups.sort(key=lambda g: (order.get(g["solution"], 9), -g["ech_ecu_mo"]))

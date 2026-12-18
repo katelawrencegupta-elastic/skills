@@ -257,7 +257,7 @@ def _eis_completeness_row(eis: dict | None) -> dict:
     return _integrity_row("Search EIS data", 0.0, False, f"EIS was not priced: {reason}.")
 
 
-def _retention_row(coverage: dict | None) -> dict:
+def _retention_row(coverage: dict | None, applies: bool = True) -> dict:
     """Share of bulk a configured delete policy or data-stream retention ages.
 
     A deployment counts while the store it leaves without a retention age is inside
@@ -267,6 +267,11 @@ def _retention_row(coverage: dict | None) -> dict:
     bulk without an age is a warning: the quote is still produced, because
     the written month is the index average of the store that has an age, not this share.
     """
+    if not applies:
+        return _integrity_row(
+            "Retention basis", None, None,
+            "Neither Observability nor Security was sized. Retention sets those estimators' retained-data ladder, and Search disk is not scaled by it.",
+        )
     if not coverage:
         return _integrity_row("Retention basis", None, None, "This run has no diagnostic coverage.")
     bulk = float(coverage.get("bulk_gb_day") or 0)
@@ -306,6 +311,8 @@ def _retention_month_row(retention: dict | None) -> dict:
     """
     retention = retention or {}
     months = retention.get("months")
+    if retention.get("applies") is False:
+        return _integrity_row("Retention month", None, None, "Neither Observability nor Security was sized, so no month is needed. Search disk is not scaled by one.")
     if not retention.get("has_bulk"):
         return _integrity_row("Retention month", None, None, "No Observability or Security month was written.")
     if months is None:
@@ -450,15 +457,16 @@ def _priced_row(priced: dict | None) -> dict:
 
 
 # Packing projects together can only save money or hold it level: it removes a project's fixed ingest
-# and minimum search power. A step that costs more than the step before it means an estimator
-# returned a total that does not fall as the fleet merges (the es3 model is not additive, and the
-# Observability sheet's ladders are). The read-back stays the dollar; the quote does not pass.
+# and minimum search power. A floor that costs more than the ceiling means an estimator returned a total that
+# does not fall as the fleet merges (the es3 model is not additive, and the Observability sheet's ladders are).
+# The read-back stays the dollar. When the headline is the floor the quote does not pass. When the headline is
+# one project per deployment the floor is the consolidation option and not the price, so the rise is a warning.
 PLAN_RISE_SHARE = 0.02
 PLAN_RISE_FLOOR_USD = 5.0
 
 
-def _plan_row(plan: list[dict] | None) -> dict:
-    """Deployment-count bars must not rise as projects merge."""
+def _plan_row(plan: list[dict] | None, headline: dict | None = None) -> dict:
+    """Deployment-count bars must not rise as projects merge. A warning under the 1:1 headline, else a failure."""
     bars = [row for row in (plan or []) if isinstance(row.get("monthly"), (int, float)) and not isinstance(row.get("monthly"), bool)]
     if len(bars) < 2:
         return _integrity_row("Estimator monotone", None, None, "The deployment-count plan has fewer than two priced steps.")
@@ -473,10 +481,16 @@ def _plan_row(plan: list[dict] | None) -> dict:
     steps = len(bars) - 1
     if not rises:
         return _integrity_row("Estimator monotone", 1.0, True, f"{steps} merge steps, none costs more than the step before it.")
-    return _integrity_row(
-        "Estimator monotone", 1.0 - len(rises) / steps, False,
-        f"{len(rises)} of {steps} merge steps cost more than the step before: " + "; ".join(rises[:4]) + ".",
-    )
+    detail = f"{len(rises)} of {steps} merge steps cost more than the step before: " + "; ".join(rises[:4]) + "."
+    if (headline or {}).get("applies") and (headline or {}).get("model") == "1to1":
+        row = _integrity_row(
+            "Estimator monotone", 1.0 - len(rises) / steps, True,
+            detail + " The headline is one project per deployment, which the consolidated floor does not use, so the quote "
+            "is still produced. Consolidating would cost more than keeping the projects apart.",
+        )
+        row["warning"] = True
+        return row
+    return _integrity_row("Estimator monotone", 1.0 - len(rises) / steps, False, detail)
 
 
 def _headline_basis_row(block: dict | None) -> dict:
@@ -789,13 +803,17 @@ def _plan_consistency_row(block: dict | None) -> dict:
 
 
 def _billing_window_row(window: dict | None) -> dict:
-    """Fail when an earlier priced month is under half the latest month, or over double it.
+    """Report an earlier priced month under half the latest month, or over double it. Never fails the quote.
 
-    Either way the window does not represent what the account pays now. The comparison is then the latest
-    month, which is the honest figure but a narrower one than the window suggests, so the check still says
-    the bill moved. The one exception is a bill that grew into its latest month (`headline_basis`
-    `peak_complete_month`): the headline is already that month's peak, so the ramp cannot mislead it.
-    A bill that fell back has no such exception, because the drop is exactly what would be overstated.
+    The window is unstable when any priced month sits outside [latest x BILLING_WINDOW_MIN_SHARE, latest /
+    BILLING_WINDOW_MIN_SHARE] (`consolidation_regional.recent_ech_months_priced`). The headline compares the
+    latest complete month, never the average, so a bill that ramped up or fell back cannot overstate or
+    understate the reduction: the figure on the page is what the account pays now. The check therefore reports
+    the move and lowers confidence, and does not block.
+
+    * A bill that grew into its latest month (`comparison_basis` `peak_complete_month`) scores 1.0: the headline is
+      that month's peak, so the ramp cannot mislead it.
+    * Any other unstable window scores 0.0, because the earlier months say the fleet was a different size.
     Fewer than two months is n/a.
     """
     window = window or {}
@@ -803,30 +821,42 @@ def _billing_window_row(window: dict | None) -> dict:
     if len(months) < 2 or window.get("stable") is None:
         return _integrity_row("Billing window", None, None, "Fewer than two priced months were recorded.")
     latest = months[-1]
+    latest_cost = float(latest.get("cost") or 0)
     if window.get("stable"):
         return _integrity_row(
             "Billing window",
             1.0,
             True,
-            f"Each of {len(months)} months is at least half of {latest.get('month')} (${float(latest.get('cost') or 0):,.2f}).",
+            f"Each of {len(months)} months is within the bound of {latest.get('month')} (${latest_cost:,.2f}).",
         )
     earlier = ", ".join(f"{row.get('month')} ${float(row.get('cost') or 0):,.2f}" for row in months[:-1])
-    if window.get("headline_basis") == "peak_complete_month":
-        # An average would sit far below what the account pays now. The headline takes the highest month, so the
-        # unstable window no longer misleads it. The months stay named so the ramp is still on the page.
-        return _integrity_row(
+    if window.get("comparison_basis") == "peak_complete_month":
+        row = _integrity_row(
             "Billing window",
             1.0,
             True,
-            f"The bill moved between months ({earlier}, then {latest.get('month')} ${float(latest.get('cost') or 0):,.2f}). "
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
             "The headline compares the highest month, not the average.",
         )
-    return _integrity_row(
-        "Billing window",
-        0.0,
-        False,
-        f"The comparison is {latest.get('month')} ${float(latest.get('cost') or 0):,.2f}. Not averaged: {earlier}.",
-    )
+    elif window.get("comparison_basis") == "window_average":
+        row = _integrity_row(
+            "Billing window",
+            0.0,
+            True,
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
+            "The comparison is the window average (--ech-scope all), which does not represent what the account pays now. "
+            "The quote is still produced.",
+        )
+    else:
+        row = _integrity_row(
+            "Billing window",
+            0.0,
+            True,
+            f"The bill moved between months ({earlier}, then {latest.get('month')} ${latest_cost:,.2f}). "
+            f"The headline compares {latest.get('month')}, the latest complete month, not an average. The quote is still produced.",
+        )
+    row["warning"] = True
+    return row
 
 
 def _share_limit_row(name: str, coverage: dict | None, key: str, limit: float, noun: str, *, blocks_quote: bool = True) -> dict:
@@ -902,7 +932,7 @@ def integrity_score(facts: dict) -> dict:
     The quote passes only when every scored check passes its own bar: 100% of
     the checks, whatever the mean is. One failed check fails the quote. Rate
     window, Counter age, Rated ingest, Region fidelity, Retention basis,
-    Retention month, and Search regions quoted warn and do not fail the quote: the first two when their
+    Retention month, Search regions quoted, Billing window, and Estimator monotone (under the 1:1 headline) warn and do not fail the quote: the first two when their
     share is above 25%, Rated ingest when unrated store is above 10%, Region
     fidelity when a sheet was written to a substitute region, Retention basis
     when more than 10% of local store has no retention age, and Retention
@@ -919,11 +949,11 @@ def integrity_score(facts: dict) -> dict:
     checks = [
         _sheet_echo(facts.get("observability") or {}, facts.get("security") or {}, list(facts.get("regional_sheets") or [])),
         _coverage_row(coverage),
-        _retention_row(coverage),
+        _retention_row(coverage, (facts.get("retention_month") or {}).get("applies", True)),
         _retention_month_row(facts.get("retention_month")),
         _rated_row(coverage),
         _priced_row(facts.get("priced")),
-        _plan_row(facts.get("plan")),
+        _plan_row(facts.get("plan"), facts.get("headline_basis")),
         _direct_row(list(facts.get("solutions") or [])),
         _line_row(facts.get("headline_monthly"), list(facts.get("lines") or [])),
         _year_row(list(facts.get("lines") or [])),

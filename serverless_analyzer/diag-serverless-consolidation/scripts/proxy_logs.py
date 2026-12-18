@@ -13,14 +13,20 @@ rest of the pipeline already carries. Monitoring and browser traffic is dropped 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
+import socket
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from constants import HOURS_PER_MONTH, MODERATE_MAX_MS, SIMPLE_MAX_MS
 
@@ -31,6 +37,39 @@ REQUEST_TIMEOUT_S = 300
 # A span that keeps failing is halved at most this many times (24 h, 12 h, 6 h, 3 h). Halving is for a
 # gateway that times out on a big span; it is not a way to keep retrying a cluster that is down.
 MAX_SPLIT_DEPTH = 3
+# Once a span cannot be halved further in time, its deployments are split into two groups and read apart, at most
+# this many times (eight groups). Unlike time, this is not exact: see `_merge_groups`.
+MAX_ID_SPLIT_DEPTH = 3
+# A finished UTC day is cached once it is this many hours old, so a late-arriving log line cannot be frozen
+# into the cache. The cache key is the query text, so a change to the query, the user-agent list or the
+# deployment ids is a different key and never reads an old day.
+CACHE_SETTLE_HOURS = 6
+
+
+class SpanHint:
+    """The longest span, in hours, that has not yet timed out in this run. Shared by every day of one `search_workload`.
+
+    A day that had to be halved teaches the days after it: they start at the size that worked instead of
+    each paying the gateway's ~120 s wait on a span it is known to refuse. It only shrinks, and only on a
+    timeout, so a blip that a retry cleared never makes later days smaller.
+    """
+
+    def __init__(self, hours: int = 24):
+        self._hours = max(1, int(hours))
+        self._lock = threading.Lock()
+
+    @property
+    def hours(self) -> int:
+        with self._lock:
+            return self._hours
+
+    def timed_out_at(self, hours: int) -> None:
+        with self._lock:
+            self._hours = max(1, min(self._hours, int(hours) // 2))
+
+
+class ProxyTimeout(RuntimeError):
+    """A call that timed out (socket timeout, HTTP 408 or 504). Retrying the same span only waits again, so it is halved."""
 # Peak window from the query: weekdays (Mon=1 .. Sun=7), UTC hours 13 up to but not including 23.
 PEAK_WEEKDAYS = 5
 PEAK_START_HOUR = 13
@@ -55,8 +94,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
-    """One ES|QL call through Kibana's internal search route. Returns the raw response."""
+def is_gateway_timeout(code: int, body: bytes) -> bool:
+    """408 and 504 are timeouts. So is a 502 "backend closed connection": the gateway in front of Kibana
+    drops the upstream connection after about 120 s, and a retry of the same span waits out the same 120 s.
+    Any other 502 is a blip and is retried."""
+    return code in (408, 504) or (code == 502 and b"backend closed connection" in body)
+
+
+def run_esql_sync(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
+    """One ES|QL call through Kibana's synchronous internal search route. Returns the raw response.
+
+    The gateway holds this one connection open for the whole query and drops it after about 120 s."""
     req = urllib.request.Request(
         base + "/internal/search/esql",
         data=json.dumps({"params": {"query": query}}).encode(),
@@ -68,7 +116,115 @@ def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) 
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
             return raw_response(json.load(resp))
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"proxy logs HTTP {exc.code}: {exc.read(300)!r}") from exc
+        body = exc.read(300)
+        kind = ProxyTimeout if is_gateway_timeout(exc.code, body) else RuntimeError
+        raise kind(f"proxy logs HTTP {exc.code}: {body!r}") from exc
+    except (socket.timeout, TimeoutError) as exc:
+        raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+        raise
+
+
+# The async route. Submit returns at once with an id, and each poll is a short call, so no connection has to
+# outlive the gateway's ~120 s limit. A bad request, a missing route or a missing method means this Kibana does not
+# have it, and the synchronous call is used instead for the rest of the process.
+ASYNC_PATH = "/internal/search/esql_async"
+ASYNC_UNAVAILABLE = (400, 404, 405, 501)
+ASYNC_POLL_S = (1.0, 2.0, 3.0, 5.0)
+ASYNC_POLL_FAILURES = 3
+CALL_TIMEOUT_S = 60
+_async_unavailable = threading.Event()
+
+
+class AsyncUnavailable(RuntimeError):
+    """The async route is not there (or answered with something that is not an async job)."""
+
+
+def _kibana_json(base: str, key: str, path: str, body: dict | None, method: str = "POST", timeout: int = CALL_TIMEOUT_S):
+    req = urllib.request.Request(
+        base + path, data=None if body is None else json.dumps(body).encode(), method=method,
+        headers={"Content-Type": "application/json", "kbn-xsrf": "true", "x-elastic-internal-origin": "kibana"},
+    )
+    req.add_unredirected_header("Authorization", f"ApiKey {key}")
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+            text = resp.read()
+            return json.loads(text) if text else {}
+    except urllib.error.HTTPError as exc:
+        body_bytes = exc.read(300)
+        kind = ProxyTimeout if is_gateway_timeout(exc.code, body_bytes) else RuntimeError
+        err = kind(f"proxy logs HTTP {exc.code}: {body_bytes!r}")
+        err.http_status = exc.code
+        raise err from exc
+    except (socket.timeout, TimeoutError) as exc:
+        raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise ProxyTimeout(f"proxy logs call timed out after {timeout}s") from exc
+        raise
+
+
+def _cancel_async(base: str, key: str, job_id: str) -> None:
+    """Best effort: stop a job nobody will read, so it does not keep running on the logging cluster."""
+    try:
+        _kibana_json(base, key, f"{ASYNC_PATH}/{job_id}", None, method="DELETE", timeout=15)
+    except Exception:
+        pass
+
+
+def run_esql_async(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
+    """One ES|QL call as an async job: submit, then poll until it is done. Returns the raw response.
+
+    `timeout` is the whole job, not one call. A job still running at that point is cancelled and raises
+    `ProxyTimeout`, so the span is halved exactly as a gateway timeout would. A poll that fails is tried again
+    a few times, because the job is still running on the other side. Raises `AsyncUnavailable` when the route
+    is missing.
+    """
+    params = {"params": {"query": query}}
+    started = time.monotonic()
+    try:
+        first = _kibana_json(base, key, ASYNC_PATH, params)
+    except RuntimeError as exc:
+        if getattr(exc, "http_status", None) in ASYNC_UNAVAILABLE:
+            raise AsyncUnavailable(str(exc)) from exc
+        raise
+    job_id = first.get("id") if isinstance(first, dict) else None
+    if not job_id or not isinstance(first.get("rawResponse"), dict):
+        raise AsyncUnavailable("the async route answered without a job id or a rawResponse")
+    body, failures, step = first, 0, 0
+    while (body.get("rawResponse") or {}).get("is_running"):
+        if time.monotonic() - started >= timeout:
+            _cancel_async(base, key, job_id)
+            raise ProxyTimeout(f"proxy logs async job still running after {timeout}s")
+        time.sleep(ASYNC_POLL_S[min(step, len(ASYNC_POLL_S) - 1)])
+        step += 1
+        try:
+            body = _kibana_json(base, key, f"{ASYNC_PATH}/{job_id}", params)
+            failures = 0
+        except (RuntimeError, OSError) as exc:
+            failures += 1
+            if getattr(exc, "http_status", None) == 404 or failures >= ASYNC_POLL_FAILURES:
+                _cancel_async(base, key, job_id)
+                raise
+    return raw_response(body)
+
+
+def run_esql(base: str, key: str, query: str, timeout: int = REQUEST_TIMEOUT_S) -> dict:
+    """One ES|QL call: the async route, and the synchronous one when this Kibana has no async route.
+
+    The fallback is only for a route that is not there. A job that fails or times out raises as it would
+    on its own, so `_read_span` retries or halves it. Whether the async route is available is remembered
+    for the process, so a Kibana without it is asked once.
+    """
+    if not _async_unavailable.is_set():
+        try:
+            return run_esql_async(base, key, query, timeout)
+        except AsyncUnavailable as exc:
+            _async_unavailable.set()
+            _log(f"async ES|QL route unavailable ({str(exc)[:120]}); using the synchronous route")
+    return run_esql_sync(base, key, query, timeout)
 
 
 def raw_response(body) -> dict:
@@ -113,7 +269,7 @@ def hourly_query(deployment_ids: list[str], start_at: datetime, end_at: datetime
 | WHERE @timestamp >= "{start}" AND @timestamp < "{end}"
  AND handling_deployment IN ({_in_list(deployment_ids)})
  AND request_source == "external"
- AND NOT ({blocked})
+ AND (user_agent IS NULL OR NOT ({blocked}))
 | EVAL
  minute = DATE_TRUNC(1 minute, @timestamp),
  hour = DATE_TRUNC(1 hour, @timestamp),
@@ -207,42 +363,147 @@ def summarize(hours: list[dict], total_hours: int | None = None) -> dict:
     return out
 
 
+def _log(message: str) -> None:
+    """Timestamped progress line on stderr. Diagnostic only: it never changes what is read or quoted."""
+    print(f"proxy-logs {datetime.now(timezone.utc):%H:%M:%S}Z {message}", file=sys.stderr, flush=True)
+
+
+def _left(deadline: float | None) -> str:
+    return "no deadline" if deadline is None else f"{deadline - time.monotonic():.0f}s of budget left"
+
+
 def _past(deadline: float | None) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
+def _merge_groups(parts: list[list[dict]]) -> list[dict]:
+    """Hourly rows read for separate groups of deployments, as one row per hour.
+
+    This is not exact, which is why a merged hour is flagged `approx`. Requests add up. The query's peak-minute
+    QPS is a maximum over the minutes of the whole set, and the groups' own peaks need not fall in the same
+    minute, so their sum is an upper bound: it can overstate the QPS, never understate it. The p90 and p99 are
+    weighted by each group's requests. Time halving has none of this, because the query groups by hour.
+    """
+    by_hour: dict[datetime, list[dict]] = {}
+    for rows in parts:
+        for row in rows:
+            by_hour.setdefault(row["hour"], []).append(row)
+    out = []
+    for hour in sorted(by_hour):
+        group = by_hour[hour]
+        merged = {"hour": hour, "approx": True,
+                  "search_requests": sum(r["search_requests"] for r in group),
+                  "peak_minute_search_qps": sum(r["peak_minute_search_qps"] for r in group)}
+        for name in ("p90", "p99"):
+            have = [r for r in group if r[name] is not None]
+            weight = sum(r["search_requests"] for r in have)
+            if not have:
+                merged[name] = None
+            elif weight > 0:
+                merged[name] = sum(r[name] * r["search_requests"] for r in have) / weight
+            else:
+                merged[name] = max(r[name] for r in have)
+        out.append(merged)
+    return out
+
+
 def _read_span(base, key, deployment_ids, start, end, run, attempts: int = 3, pause: float = 5.0,
-               deadline: float | None = None, depth: int = 0) -> list[dict]:
+               deadline: float | None = None, depth: int = 0, hint: SpanHint | None = None,
+               id_depth: int = 0) -> list[dict]:
     """One span of hours. A gateway timeout or dropped connection is retried, then the span is split in half.
 
     `deadline` is a `time.monotonic()` instant. Past it no further call is made and no further wait is
     taken: the span raises, and the caller records the region as unread. A span is halved at most
     `MAX_SPLIT_DEPTH` times. Without a deadline the retries and halving are bounded only by those two.
+
+    `hint` (see `SpanHint`) cuts a span longer than the size already known to work before any call is made.
+    When halving in time has run out, the deployments are split into two groups and read apart, at most
+    `MAX_ID_SPLIT_DEPTH` times. That merge is approximate (`_merge_groups`).
     """
+    hours = int((end - start).total_seconds() // 3600)
+    if hint is not None and hours > 1 and hours > hint.hours:
+        size = hint.hours
+        _log(f"cutting {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} into {size} h spans: a longer one already timed out in this run")
+        rows: list[dict] = []
+        cursor = start
+        while cursor < end:
+            nxt = min(cursor + timedelta(hours=size), end)
+            rows += _read_span(base, key, deployment_ids, cursor, nxt, run, attempts, pause, deadline, depth, hint, id_depth)
+            cursor = nxt
+        return rows
     last: Exception | None = None
     for attempt in range(attempts):
         if _past(deadline):
             raise RuntimeError(f"proxy logs exceeded their time budget before {start:%Y-%m-%d %H:00} UTC was read")
+        span = f"{start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} depth {depth} try {attempt + 1}/{attempts}"
+        began = time.monotonic()
+        _log(f"call start {span} ({len(deployment_ids)} deployment(s), {_left(deadline)})")
         try:
-            return _hour_rows(run(base, key, hourly_query(deployment_ids, start, end)))
+            rows = _hour_rows(run(base, key, hourly_query(deployment_ids, start, end)))
+            _log(f"call ok    {span} {time.monotonic() - began:.1f}s, {len(rows)} hourly row(s)")
+            return rows
+        except ProxyTimeout as exc:
+            # The span is too big for the gateway. The same call would wait out the same timeout, so halve it now.
+            last = exc
+            _log(f"call TIMEOUT {span} after {time.monotonic() - began:.1f}s: {str(exc)[:200]}")
+            break
         except (RuntimeError, OSError) as exc:
             last = exc
+            _log(f"call FAIL  {span} after {time.monotonic() - began:.1f}s: {type(exc).__name__}: {str(exc)[:200]}")
             if attempt + 1 < attempts:
                 wait = pause * (attempt + 1)
                 if deadline is not None:
                     wait = max(0.0, min(wait, deadline - time.monotonic()))
                 time.sleep(wait)
-    hours = int((end - start).total_seconds() // 3600)
-    if hours <= 1 or depth >= MAX_SPLIT_DEPTH or _past(deadline):
-        raise RuntimeError(f"proxy logs failed for {start:%Y-%m-%d %H:00} UTC: {last}")
-    mid = start + timedelta(hours=hours // 2)
-    return (_read_span(base, key, deployment_ids, start, mid, run, attempts, pause, deadline, depth + 1)
-            + _read_span(base, key, deployment_ids, mid, end, run, attempts, pause, deadline, depth + 1))
+    fail = f"proxy logs failed for {start:%Y-%m-%d %H:00} UTC: {last}"
+    if _past(deadline):
+        raise RuntimeError(fail)
+    if hours > 1 and depth < MAX_SPLIT_DEPTH:
+        mid = start + timedelta(hours=hours // 2)
+        _log(f"splitting {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} at {mid:%H:00} (depth {depth} -> {depth + 1}, {_left(deadline)})")
+        rows = (_read_span(base, key, deployment_ids, start, mid, run, attempts, pause, deadline, depth + 1, hint, id_depth)
+                + _read_span(base, key, deployment_ids, mid, end, run, attempts, pause, deadline, depth + 1, hint, id_depth))
+        if hint is not None and isinstance(last, ProxyTimeout):
+            hint.timed_out_at(hours)   # learned only once the halves have read, so a span that cannot be read teaches nothing
+        return rows
+    if len(deployment_ids) > 1 and id_depth < MAX_ID_SPLIT_DEPTH:
+        half = len(deployment_ids) // 2
+        _log(f"splitting {len(deployment_ids)} deployment(s) of {start:%Y-%m-%d %H:00}..{end:%Y-%m-%d %H:00} into {half} + "
+             f"{len(deployment_ids) - half} (id depth {id_depth} -> {id_depth + 1}, {_left(deadline)}); the merged hours are approximate")
+        parts = [_read_span(base, key, group, start, end, run, attempts, pause, deadline, depth, hint, id_depth + 1)
+                 for group in (deployment_ids[:half], deployment_ids[half:])]
+        return _merge_groups(parts)
+    raise RuntimeError(fail)
+
+
+def _cache_file(cache_dir: Path, deployment_ids: list[str], start: datetime, end: datetime) -> Path:
+    digest = hashlib.sha256(hourly_query(deployment_ids, start, end).encode()).hexdigest()[:32]
+    return Path(cache_dir) / f"{start:%Y-%m-%d}_{digest}.json"
+
+
+def _cache_load(path: Path) -> list[dict] | None:
+    try:
+        rows = json.loads(path.read_text())
+        return [{**row, "hour": datetime.fromisoformat(row["hour"])} for row in rows]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _cache_save(path: Path, rows: list[dict]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps([{**row, "hour": row["hour"].isoformat()} for row in rows]))
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+    except OSError:
+        pass  # a cache that cannot be written costs a re-read, not the run
 
 
 def search_workload(
     base: str, key: str, deployment_ids: list[str], *, days: int = DEFAULT_DAYS, now: datetime | None = None,
     run=run_esql, workers: int = 1, deadline: float | None = None,
+    cache_dir: Path | None = None, use_cache: bool = True,
 ) -> dict:
     """The Search workload the estimators read, from the last `days` complete UTC days.
 
@@ -250,6 +511,10 @@ def search_workload(
     p90 latency), complexity (simple, moderate or complex) and pct_hours_mo. The month is split by the
     share of every hour in the window that had requests in each band. An hour with no requests is idle,
     so idle is whatever the two bands leave of the window.
+
+    With `cache_dir`, each finished day is kept on disk once it is `CACHE_SETTLE_HOURS` old, and a rerun reads
+    only the days it does not have. `use_cache=False` re-reads every day (and rewrites the cache). A day that
+    came back partial never reaches the cache, because `raw_response` rejects it first.
     """
     if not deployment_ids:
         raise ValueError("no Search deployments to read from the proxy logs")
@@ -259,15 +524,41 @@ def search_workload(
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     spans = [(today - timedelta(days=back), today - timedelta(days=back - 1)) for back in range(days, 0, -1)]
 
-    def read(span: tuple[datetime, datetime]) -> list[dict]:
-        return _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline)
+    _log(f"workload start: {len(deployment_ids)} deployment(s), {days} day(s), {workers} worker(s), {_left(deadline)}")
+    began_all = time.monotonic()
 
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            parts = list(pool.map(read, spans))
-    else:
-        parts = [read(span) for span in spans]
+    hint = SpanHint()
+    done: list[int] = []
+    from_cache: list[int] = []
+    cacheable_before = now - timedelta(hours=CACHE_SETTLE_HOURS)
+
+    def read(span: tuple[datetime, datetime]) -> list[dict]:
+        path = _cache_file(cache_dir, deployment_ids, span[0], span[1]) if cache_dir and span[1] <= cacheable_before else None
+        if path is not None and use_cache:
+            rows = _cache_load(path)
+            if rows is not None:
+                done.append(1)
+                from_cache.append(1)
+                return rows
+        rows = _read_span(base, key, deployment_ids, span[0], span[1], run, deadline=deadline, hint=hint)
+        if path is not None:
+            _cache_save(path, rows)
+        done.append(1)
+        return rows
+
+    try:
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                parts = list(pool.map(read, spans))
+        else:
+            parts = [read(span) for span in spans]
+    except RuntimeError as exc:
+        saved = " The days read are kept for the next run." if cache_dir else ""
+        raise RuntimeError(f"{exc} ({len(done)} of {days} days read.{saved})") from exc
     hours: list[dict] = [row for part in parts for row in part]
+    approximate = sum(1 for row in hours if row.get("approx"))
+    _log(f"workload read {len(hours)} hourly row(s) in {time.monotonic() - began_all:.1f}s"
+         + (f"; {approximate} of them merged from separate deployment groups (peak QPS is an upper bound)" if approximate else ""))
     if not hours:
         raise RuntimeError("the proxy logs returned no external search or request traffic for these deployments")
     result = summarize(hours, total_hours=days * 24)
@@ -295,6 +586,9 @@ def search_workload(
         "window_start": (today - timedelta(days=days)).strftime("%Y-%m-%d"),
         "window_end": (today - timedelta(days=1)).strftime("%Y-%m-%d"),
         "deployments": list(deployment_ids),
+        "cached_days": len(from_cache),
+        # Hours read as separate deployment groups and merged. Their peak QPS is an upper bound, not the measured peak.
+        "approximate_hours": approximate,
         # Hours with requests, the hours the shares count. rows_returned also counts zero-request rows.
         "sampled_hours": sum(int(row.get("hours") or 0) for row in result.values()),
         "rows_returned": len(hours),

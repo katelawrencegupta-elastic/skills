@@ -1275,5 +1275,99 @@ class SiblingReaderStillWorks(Workdir):
         self.assertEqual(acc["solutions"]["totals"]["security"]["deployments"], 1)
 
 
+class WorkloadHistogramBudget(unittest.TestCase):
+    """The index-telemetry read has a time budget: past it, the read stops and says it is partial."""
+
+    NAMES = [f"idx-{n}" for n in range(fetch_org._WORKLOAD_HIST_BATCH * 3)]
+
+    def run_hist(self, es_post, deadline):
+        status: dict = {}
+        with mock.patch.object(fetch_org, "es_post", es_post), contextlib.redirect_stderr(io.StringIO()):
+            rows = fetch_org._workload_histogram("http://x", "k", {}, {}, self.NAMES, deadline=deadline, status=status)
+        return rows, status
+
+    def test_all_batches_read_is_complete(self):
+        calls = []
+        rows, status = self.run_hist(lambda *a, **k: calls.append(1) or {"aggregations": {"by_day": {"buckets": []}}}, None)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual((status["complete"], status["done"], status["batches"]), (True, 3, 3))
+
+    def test_a_batch_past_the_budget_stops_the_read_as_partial(self):
+        calls = []
+
+        def es_post(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise TimeoutError("time budget spent before x was read")
+            return {"aggregations": {"by_day": {"buckets": []}}}
+
+        rows, status = self.run_hist(es_post, 1.0)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(status["complete"])
+        self.assertEqual(status["done"], 1)
+        self.assertIn("batch 2 of 3", status["reason"])
+
+    def test_es_post_makes_no_call_past_its_deadline(self):
+        with mock.patch.object(fetch_org.urllib.request, "urlopen", side_effect=AssertionError("called")):
+            with self.assertRaises(TimeoutError):
+                fetch_org.es_post("http://x", "k", "p", {}, deadline=fetch_org.time.monotonic() - 1)
+
+    def test_parallel_read_overlaps_and_matches_the_sequential_result(self):
+        import threading
+        import time as _time
+
+        live = {"now": 0, "max": 0}
+        guard = threading.Lock()
+
+        def es_post(base, key, path, body, deadline=None):
+            names = body["query"]["bool"]["filter"][2]["terms"]["index.name"]
+            with guard:
+                live["now"] += 1
+                live["max"] = max(live["max"], live["now"])
+            _time.sleep(0.05)
+            with guard:
+                live["now"] -= 1
+            rows = [{"key": n, "st": {"value": 1}, "tm": {"value": 1}, "docs": {"value": 1}} for n in names]
+            return {"aggregations": {"by_day": {"buckets": [{"key_as_string": "2026-12-01T00:00:00.000Z", "by_idx": {"buckets": rows}}]}}}
+
+        def run(workers):
+            status: dict = {}
+            with mock.patch.object(fetch_org, "es_post", es_post), contextlib.redirect_stderr(io.StringIO()):
+                out = fetch_org._workload_histogram("http://x", "k", {}, {}, self.NAMES, status=status, workers=workers)
+            return out, status
+
+        sequential, seq_status = run(1)
+        live["max"] = 0
+        parallel, par_status = run(4)
+        self.assertGreater(live["max"], 1)
+        self.assertLessEqual(live["max"], 4)
+        self.assertEqual(parallel, sequential)
+        self.assertEqual((par_status["complete"], par_status["done"]), (True, 3))
+
+    def test_a_failed_batch_makes_the_parallel_read_partial_and_stops_later_batches(self):
+        calls = []
+
+        def es_post(base, key, path, body, deadline=None):
+            names = body["query"]["bool"]["filter"][2]["terms"]["index.name"]
+            calls.append(names[0])
+            if names[0] == self.NAMES[0]:
+                raise TimeoutError("time budget spent before x was read")
+            return {"aggregations": {"by_day": {"buckets": []}}}
+
+        status: dict = {}
+        with mock.patch.object(fetch_org, "es_post", es_post), contextlib.redirect_stderr(io.StringIO()):
+            fetch_org._workload_histogram("http://x", "k", {}, {}, self.NAMES, status=status, workers=2)
+        self.assertFalse(status["complete"])
+        self.assertIn("batch 1 of 3", status["reason"])
+
+    def test_workers_and_budget_scale(self):
+        with mock.patch.dict(os.environ, {"K360_WORKLOAD_WORKERS": "2"}):
+            self.assertEqual(fetch_org.workload_workers(), 2)
+        with mock.patch.dict(os.environ, {"K360_WORKLOAD_WORKERS": "junk"}):
+            self.assertEqual(fetch_org.workload_workers(), fetch_org.WORKLOAD_WORKERS)
+        self.assertEqual(fetch_org.workload_budget_s(36, 4), 540)
+        self.assertEqual(fetch_org.workload_budget_s(2, 4), fetch_org.WORKLOAD_BUDGET_MIN_S)
+
+
 if __name__ == "__main__":
     unittest.main()

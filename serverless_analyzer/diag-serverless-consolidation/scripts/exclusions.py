@@ -50,12 +50,19 @@ def monitoring_names(names) -> list[str]:
     return out
 
 
-def ids_for_names(names: list[str], id_to_name: dict[str, str]) -> tuple[list[str], list[str]]:
-    """(ids, names with no id). A name shared by several deployments gives every id."""
-    wanted = set(names)
+def ids_for_names(names: list[str], id_to_name: dict[str, str], label_ids: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
+    """(ids, names with no id). A name shared by several deployments gives every id.
+
+    `label_ids` is the org report's label to id map (`deployment_ids`). A label is unique, so it names exactly one
+    id, including a label such as `prod [aaaaaaaa]` that the admin listing, which knows only the name, cannot match.
+    """
+    label_ids = label_ids or {}
+    by_label = {n: str(label_ids[n]).lower() for n in names if n in label_ids}
+    rest = [n for n in names if n not in by_label]
+    wanted = set(rest)
     ids = [str(i).lower() for i, n in id_to_name.items() if n in wanted]
     found = {n for n in id_to_name.values() if n in wanted}
-    return sorted(set(ids)), [n for n in names if n not in found]
+    return sorted(set(ids) | set(by_label.values())), [n for n in rest if n not in found]
 
 
 def resolve_names(ids: list[str], id_to_name: dict[str, str]) -> list[dict]:
@@ -80,7 +87,10 @@ def _mean(values: list[float]) -> float:
 
 def apply_exclusions(acc: dict, org: dict, excluded: list[dict]) -> dict:
     """Remove the excluded deployments from the account in place. Returns the record kept in the brief."""
-    names = {e["name"] for e in excluded}
+    # The account keys a deployment by the org report's label, which is unique. The manifest and the admin list know it
+    # by its name, which two deployments can share, so an excluded id is turned into its label first.
+    label_by_id = {str(i).lower(): label for label, i in ((org or {}).get("deployment_ids") or {}).items()}
+    names = {label_by_id.get(str(e.get("id") or "").lower(), e["name"]) for e in excluded}
     ecu = acc.setdefault("ecu", {})
     dep_daily = ecu.get("daily_deployment_costs") or {}
     daily_labels = list(dep_daily.get("days") or [])
@@ -99,12 +109,16 @@ def apply_exclusions(acc: dict, org: dict, excluded: list[dict]) -> dict:
             if month in month_removed:
                 month_removed[month] += float(value or 0)
     if daily_exact:
-        month_removed = {month: 0.0 for month in months}
+        # The daily series is exact for a month it covers from the first day. A month it starts part way through, or
+        # one before its window, keeps the removal read from the monthly series.
+        whole = {day[:7] for day in daily_labels if day[8:10] == "01"}
+        from_daily = {month: 0.0 for month in months}
         for name in names:
             values = daily_by_deployment.get(name) or [0.0] * len(daily_labels)
             for day, value in zip(daily_labels, values):
-                if day[:7] in month_removed:
-                    month_removed[day[:7]] += float(value or 0)
+                if day[:7] in from_daily:
+                    from_daily[day[:7]] += float(value or 0)
+        month_removed = {month: (from_daily[month] if month in whole else month_removed[month]) for month in months}
     new_totals = [round(max(0.0, t - month_removed.get(m, 0.0)), 2) for m, t in zip(months, old_totals)]
     removed_ecu = round(sum(old_totals) - sum(new_totals), 2)
     if new_totals:
