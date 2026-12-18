@@ -17,8 +17,10 @@ The account summary stays on run_account_analysis.py --skip-diags --skip-sizing.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
+import functools
 import json
 import os
 import subprocess
@@ -35,7 +37,7 @@ _account_root = find_skill("k360-account-analysis", HERE)
 K360_SCRIPTS = scripts_dir(_account_root)
 sys.path.insert(0, str(K360_SCRIPTS))
 
-from consolidation import apply_quote_lookback, build_consolidation  # noqa: E402
+from consolidation import apply_quote_lookback, build_consolidation as _build_consolidation  # noqa: E402
 from diag_inputs import ESTIMATE_MONTHS, written_month  # noqa: E402
 from privacy import seal_text  # noqa: E402
 from render_pdf import export_documents, support_uplift_drivers  # noqa: E402
@@ -54,10 +56,79 @@ from run_account_analysis import (  # noqa: E402
 from constants import DIAGNOSTIC_STALE_DAYS, EXCLUDED_FROM_ESTIMATE, PER_DEPLOYMENT_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_ATTEMPTS, QUOTE_TELEMETRY_BUDGET_S, QUOTE_TELEMETRY_GRACE_S, TEMPLATE_MISMATCH_EXIT  # noqa: E402
 
 
+class StageTimer:
+    """Wall-clock time for each stage of a run, in the order the stages started.
+
+    Stages nest: a row carries its `depth`, so a stage that contains others (the diagnostic quote) shows its own
+    total and its parts. Rows go to stderr as they finish, to the run manifest as `timings`, and to a table at the
+    end of the run. Timing changes nothing the quote reads.
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self._depth = 0
+
+    def reset(self) -> None:
+        self.rows.clear()
+        self._depth = 0
+
+    @contextlib.contextmanager
+    def measure(self, name: str):
+        row = {"stage": name, "depth": self._depth, "sec": None}
+        self.rows.append(row)
+        self._depth += 1
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            row["sec"] = round(time.monotonic() - began, 1)
+            print(f"TIME: {'  ' * row['depth']}{name} {row['sec']:.1f}s", file=sys.stderr, flush=True)
+
+    def table(self, elapsed: float | None = None) -> list[str]:
+        """The stages as lines, plus the time no stage accounts for."""
+        lines = [f"  {'  ' * r['depth']}{r['stage']:<{max(8, 46 - 2 * r['depth'])}} {float(r['sec'] or 0):>8.1f}s" for r in self.rows]
+        if elapsed is not None:
+            top = sum(float(r["sec"] or 0) for r in self.rows if r["depth"] == 0)
+            lines.append(f"  {'top-level stages':<46} {top:>8.1f}s")
+            lines.append(f"  {'not in any stage':<46} {max(0.0, elapsed - top):>8.1f}s")
+        return lines
+
+
+TIMER = StageTimer()
+
+
+def timed_stage_decorator(name: str):
+    return lambda fn: timed(name, fn)
+
+
+def timed(name: str, fn):
+    """`fn` wrapped so each call is one timed stage called `name`."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with TIMER.measure(name):
+            return fn(*args, **kwargs)
+    return run
+
+
+def build_consolidation(acc: dict, infra: dict | None) -> dict:
+    """`consolidation.build_consolidation`, timed. A run builds it more than once, and each build is its own row."""
+    with TIMER.measure("build_consolidation"):
+        return _build_consolidation(acc, infra)
+
+
+def _stage_label(cmd: list[str]) -> str:
+    """A readable name for a subprocess step: the script and the mode flags that say which pass it is."""
+    script = Path(str(cmd[1])).name if len(cmd) > 1 else "step"
+    modes = [c for c in cmd if c in ("--projects", "--deployment-plan", "--dedupe")]
+    return " ".join([script, *modes])
+
+
 def _run(cmd: list[str]) -> None:
     """Run one step. A template mismatch stops the whole run instead of quoting without it."""
     try:
-        _run_command(cmd)
+        with TIMER.measure(_stage_label(cmd)):
+            _run_command(cmd)
     except subprocess.CalledProcessError as exc:
         if exc.returncode == TEMPLATE_MISMATCH_EXIT:
             raise SystemExit(
@@ -141,6 +212,7 @@ class telemetry_lock:
         return False
 
 
+@timed_stage_decorator("search: proxy-log reads")
 def fetch_proxy_workloads(read, *, lock_path: Path, budget_s: float = QUOTE_TELEMETRY_BUDGET_S,
                           grace_s: float = QUOTE_TELEMETRY_GRACE_S, attempts: int = QUOTE_TELEMETRY_ATTEMPTS):
     """Read the Search workload from the proxy logs: one run at a time on this machine, inside a time budget.
@@ -405,6 +477,8 @@ def run_manifest(args, acc: dict, started: float, *, preflight_rows: list[dict] 
         },
         "savings": cons.get("savings"),
         "exports": sorted((acc.get("exports") or {}).keys()),
+        # Seconds per stage, in start order; `depth` 1 and up are parts of the stage above them.
+        "timings": [dict(row) for row in TIMER.rows],
     }
 
 
@@ -919,7 +993,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
             errors = []
             for oid in org_ids:
                 try:
-                    pulled = pull_diagnostics(env, oid, out_dir, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
+                    pulled = timed(f"diagnostics: pull {oid}", pull_diagnostics)(env, oid, out_dir, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
                     download_failed.extend(
                         {"name": r.get("name"), "id": r.get("id"), "error": r.get("error"), "attempts": r.get("attempts")}
                         for r in pulled if r.get("result") == "error"
@@ -960,7 +1034,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
             "were then, against a current billing window. A copied or re-downloaded zip carries a newer date than its capture.",
         )
     try:
-        rows = parse_diagnostics(out_dir, captured=captured, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
+        rows = timed("diagnostics: parse bundles", parse_diagnostics)(out_dir, captured=captured, exclude_ids=set(getattr(args, "exclude_ids", None) or []))
     except Exception as ex:
         print(f"WARN: diagnostic parse failed ({ex!r})", file=sys.stderr)
         sz["diagnostics_status"] = f"diagnostic parse failed ({ex!r})"
@@ -995,7 +1069,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
         key = env.get("FOUND_ADMIN_API_KEY")
         names: set[str] = set()
         for oid in org_ids:
-            names.update(str(x.get("name")) for x in list_deployments(base, key, oid) if x.get("name"))
+            names.update(str(x.get("name")) for x in timed("diagnostics: admin deployment list", list_deployments)(base, key, oid) if x.get("name"))
         admin_names = names or None
     except Exception as ex:
         stage(
@@ -1005,7 +1079,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
             "understated by any deployment that no longer exists.",
         )
     options = quote_options_from(args)
-    diag = apply_diagnostics(
+    diag = timed("diagnostics: join bundles to billing", apply_diagnostics)(
         acc, rows, admin_names,
         unmeasured=options["unmeasured"],
     )
@@ -1195,6 +1269,7 @@ def _diagnostics_document(acc: dict, infra: dict, folder: Path, env: dict, args)
 
 def main() -> None:
     started = time.time()
+    TIMER.reset()
     args = parse_args(description=__doc__)
     from diag_inputs import whole_months
     from constants import DAYS_PER_MONTH
@@ -1246,7 +1321,7 @@ def main() -> None:
         print("NOTE: --keep-serverless-spend has no effect with --ech-scope priced; only priced deployments are compared.", file=sys.stderr)
     # A consolidation run leaves stack-monitoring clusters out. The account summary does not.
     args.auto_exclude_monitoring = not getattr(args, "keep_monitoring", False)
-    acc, infra, folder, env, acc_path = prepare_account(args)
+    acc, infra, folder, env, acc_path = timed("account: fetch and prepare", prepare_account)(args)
     # Until a diagnostic quote replaces it, this account is the K360 backup.
     acc.setdefault("meta", {})["method"] = method_stamp(args.lookback_days, diagnostic=False)
     acc.setdefault("sizing", {})["quote_options"] = quote_options_from(args)
@@ -1264,7 +1339,7 @@ def main() -> None:
     diag_failed = False
     if acc["sizing"]["triggered"] and not args.skip_diags:
         try:
-            diag_acc = _diagnostics_document(acc, infra, folder, env, args)
+            diag_acc = timed("diagnostic quote (all its stages)", _diagnostics_document)(acc, infra, folder, env, args)
         except Exception as ex:
             warn(acc, "diagnostics_unavailable", f"the diagnostic consolidation failed ({ex!r}). No measured quote was produced.")
             acc["sizing"]["diagnostics_status"] = f"diagnostics consolidation failed ({ex!r})"
@@ -1421,7 +1496,7 @@ def main() -> None:
     # 5. report
     run_key = acc["meta"]["run_key"]
     report_path = folder / f"{run_key}_account_report.md"
-    seal_text(report_path, render(acc))
+    seal_text(report_path, timed("report: markdown", render)(acc))
 
     # 6. PDF export. Every finished scenario is printed on one Chrome pool.
     if not args.skip_pdf:
@@ -1433,7 +1508,7 @@ def main() -> None:
                 ])
             else:
                 jobs = quote_pdf_jobs(acc, None, [])
-            acc["exports"] = export_documents(jobs, folder)
+            acc["exports"] = timed("pdf: render and export", export_documents)(jobs, folder)
             for kind, e in acc["exports"].items():
                 if isinstance(e, dict) and e.get("error") and not e.get("pdf"):
                     warn(acc, "pdf_export_failed", f"the {kind} PDF was not written ({e['error']}). Any PDF of that name on disk or in Drive is from an earlier run.", "medium")
@@ -1477,6 +1552,9 @@ def main() -> None:
         "ingest_source": brief.get("ingest_source"),
         "k360_ingest": brief.get("k360_ingest"),
     }, separators=(",", ":")))
+    print("TIMINGS (seconds)", file=sys.stderr)
+    for line in TIMER.table(time.time() - started):
+        print(line, file=sys.stderr)
     manifest_path = folder / f"{run_key}_run.json"
     seal_text(manifest_path, json.dumps(run_manifest(args, acc, started, preflight_rows=checks), indent=2))
     print(f"brief {printed}", flush=True)
